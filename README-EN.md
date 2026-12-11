@@ -396,6 +396,17 @@ All methods require an **OpenDART auth key**.
 
 ---
 
+### Guided setup
+
+With [Node.js 20.19.0 or later](https://nodejs.org), run:
+
+```bash
+npx -y korean-dart-mcp setup
+```
+
+The wizard prompts for your OpenDART key and writes the MCP entry to the
+configuration file for the client you select. Restart that client after setup.
+
 ### Method 0: Claude Code plugin (one-liner)
 
 [Claude Code](https://docs.claude.com/en/docs/claude-code) users can install via marketplace:
@@ -411,7 +422,7 @@ Prompts for the OpenDART key once. 15 DART tools are live after that.
 
 ### Method 1: Claude Desktop / Cursor / Windsurf (recommended)
 
-**Prerequisite**: [Node.js 20+](https://nodejs.org).
+**Prerequisite**: [Node.js 20.19.0 or later](https://nodejs.org).
 
 **Config file location:**
 
