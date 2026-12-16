@@ -2,8 +2,10 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { mkdtempSync, rmSync, readFileSync, existsSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
-import { CorpCodeResolver } from "./corp-code.js";
+import { deflateRawSync } from "node:zlib";
+import { CorpCodeResolver, streamCorpCodeXml, type CorpRecord } from "./corp-code.js";
 import type { DartClient } from "./dart-client.js";
 
 /** 윈도우에서 남이 연 파일을 지우거나 옮길 수 없는 상황을 재현하는 스위치. */
@@ -130,5 +132,122 @@ describe("CorpCodeResolver — 캐시 동시 재생성", () => {
     const r = new CorpCodeResolver({ cacheDir, forceRefresh: true });
     await expect(r.init(fakeClient())).rejects.toThrow(/EPERM/);
     expect(readdirSync(cacheDir).filter((f) => f.includes(".tmp-"))).toEqual([]);
+  });
+});
+
+function crc32(buf: Buffer): number {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    c ^= buf[i];
+    for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (0xedb88320 & -(c & 1));
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+function makeSingleZip(filename: string, contentBuf: Buffer): Buffer {
+  const nameBuf = Buffer.from(filename, "utf8");
+  const compressed = deflateRawSync(contentBuf);
+  const crc = crc32(contentBuf);
+
+  const lfh = Buffer.alloc(30 + nameBuf.length);
+  lfh.writeUInt32LE(0x04034b50, 0);
+  lfh.writeUInt16LE(20, 4);
+  lfh.writeUInt16LE(0x0800, 6);
+  lfh.writeUInt16LE(8, 8);
+  lfh.writeUInt32LE(crc, 14);
+  lfh.writeUInt32LE(compressed.length, 18);
+  lfh.writeUInt32LE(contentBuf.length, 22);
+  lfh.writeUInt16LE(nameBuf.length, 26);
+  nameBuf.copy(lfh, 30);
+
+  const cdh = Buffer.alloc(46 + nameBuf.length);
+  cdh.writeUInt32LE(0x02014b50, 0);
+  cdh.writeUInt16LE(20, 4);
+  cdh.writeUInt16LE(20, 6);
+  cdh.writeUInt16LE(0x0800, 8);
+  cdh.writeUInt16LE(8, 10);
+  cdh.writeUInt32LE(crc, 16);
+  cdh.writeUInt32LE(compressed.length, 20);
+  cdh.writeUInt32LE(contentBuf.length, 24);
+  cdh.writeUInt16LE(nameBuf.length, 28);
+  nameBuf.copy(cdh, 46);
+
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(1, 8);
+  eocd.writeUInt16LE(1, 10);
+  eocd.writeUInt32LE(cdh.length, 12);
+  eocd.writeUInt32LE(lfh.length + compressed.length, 16);
+
+  return Buffer.concat([lfh, compressed, cdh, eocd]);
+}
+
+describe("streamCorpCodeXml & 방어 검증", () => {
+  let cacheDir: string;
+
+  beforeEach(() => {
+    cacheDir = mkdtempSync(join(tmpdir(), "corp-code-stream-"));
+    vi.spyOn(console, "error").mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    rmSync(cacheDir, { recursive: true, force: true });
+  });
+
+  it("청크 경계(태그·엔티티·멀티바이트 UTF-8 분할)에서도 모든 레코드를 정확히 파싱한다", async () => {
+    const xml = Buffer.from(
+      `<result>
+        <list><corp_code>00126380</corp_code><corp_name>삼성전자 &amp; 자회사</corp_name><stock_code>005930</stock_code><modify_date>20261216</modify_date></list>
+        <list><corp_code>00266961</corp_code><corp_name>NAVER &#40;네이버&#41;</corp_name><corp_eng_name>NAVER &lt;Corp&gt;&#x21;</corp_eng_name><stock_code>035420</stock_code></list>
+        <list><corp_code></corp_code><corp_name>코드누락스킵</corp_name></list>
+      </result>`,
+      "utf8",
+    );
+
+    const stream = new PassThrough();
+    const out: CorpRecord[] = [];
+    const done = streamCorpCodeXml(stream, (r) => out.push(r));
+
+    for (let i = 0; i < xml.length; i += 7) {
+      stream.write(xml.subarray(i, i + 7));
+    }
+    stream.end();
+
+    expect(await done).toBe(2);
+    expect(out).toEqual([
+      {
+        corp_code: "00126380",
+        corp_name: "삼성전자 & 자회사",
+        corp_eng_name: undefined,
+        stock_code: "005930",
+        modify_date: "20261216",
+      },
+      {
+        corp_code: "00266961",
+        corp_name: "NAVER (네이버)",
+        corp_eng_name: "NAVER <Corp>!",
+        stock_code: "035420",
+        modify_date: undefined,
+      },
+    ]);
+  });
+
+  it("빈 CORPCODE.xml 이면 캐시 파일을 남기지 않고 오류를 던진다", async () => {
+    const emptyZip = makeSingleZip("CORPCODE.xml", Buffer.from("<result></result>", "utf8"));
+    const resolver = new CorpCodeResolver({ cacheDir, forceRefresh: true });
+    await expect(
+      resolver.init({ getZip: async () => emptyZip } as unknown as DartClient),
+    ).rejects.toThrow(/읽지 못했습니다/);
+    expect(existsSync(join(cacheDir, "corp_code.sqlite"))).toBe(false);
+    expect(readdirSync(cacheDir).filter((f) => f.includes(".tmp-"))).toEqual([]);
+  });
+
+  it("ZIP 에 CORPCODE.xml 이 없으면 거부한다", async () => {
+    const badZip = makeSingleZip("OTHER.xml", Buffer.from("<foo/>", "utf8"));
+    const resolver = new CorpCodeResolver({ cacheDir, forceRefresh: true });
+    await expect(
+      resolver.init({ getZip: async () => badZip } as unknown as DartClient),
+    ).rejects.toThrow(/CORPCODE\.xml not found/);
   });
 });
