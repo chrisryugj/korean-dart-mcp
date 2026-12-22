@@ -5,6 +5,10 @@
  * 해결: 서버 기동 시 `corpCode.xml` 전체 덤프를 내려받아 SQLite 로 인덱싱.
  *       첫 호출 시 한 번만 받고, 이후는 캐시 디렉터리에서 재사용 (24h TTL).
  *
+ * 최적화: 30MB 전체 XML 문자열과 DOM 트리를 메모리에 펼치지 않고,
+ *         ZIP 엔트리 스트림에서 청크 단위로 `<list>` 레코드를 파싱해
+ *         임시 SQLite 파일에 2,000건씩 배치 적재한 뒤 인덱스를 생성한다.
+ *
  * 엔드포인트: /api/corpCode.xml  (ZIP → CORPCODE.xml)
  * 레코드 형식: <list><corp_code>...</corp_code><corp_name>...</corp_name>
  *              <corp_eng_name>...</corp_eng_name><stock_code>...</stock_code>
@@ -15,10 +19,11 @@ import { mkdirSync, existsSync, unlinkSync, renameSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import type { Readable } from "node:stream";
+import { StringDecoder } from "node:string_decoder";
 import Database from "better-sqlite3";
-import { DOMParser } from "@xmldom/xmldom";
+import yauzl from "yauzl";
 import type { DartClient } from "./dart-client.js";
-import { safeUnzipToMemory } from "../utils/safe-zip.js";
 
 export interface CorpRecord {
   corp_code: string;
@@ -41,6 +46,11 @@ const DEFAULT_TTL_MS = 24 * 60 * 60 * 1000;
 const CORP_CODE_RE = /^\d{8}$/;
 const STOCK_CODE_RE = /^\d{6}$/;
 
+// corp_code 전량 덤프는 현재 ~30MB 수준. 장기 성장 대비 300MB 상한 적용 (ZIP bomb 방어).
+const MAX_CORPCODE_ENTRY_BYTES = 300 * 1024 * 1024;
+const MAX_CORPCODE_ZIP_ENTRIES = 16;
+const SQLITE_BATCH_SIZE = 2000;
+
 // 영문 corp_name 으로 등록된 한국 상장사 — 한글 query 로 LIKE 매칭이 안 되어
 // 자회사로 잘못 resolve 되는 케이스 방어. corp_code 는 OpenDART corpCode.xml 검증 필요.
 // "현대차" 같은 약어도 자회사 우선 정렬되는 케이스라 alias 에 포함.
@@ -48,6 +58,103 @@ const KOREAN_ALIAS: Record<string, string> = {
   네이버: "00266961", // NAVER
   현대차: "00164742", // 현대자동차
 };
+
+const NAMED_ENTITIES: Record<string, string> = {
+  lt: "<",
+  gt: ">",
+  amp: "&",
+  quot: '"',
+  apos: "'",
+};
+
+const FIELD_RE = /<(\w+)>([^<]*)<\/\1>/g;
+
+export function decodeXmlEntities(input: string): string {
+  return input.replace(
+    /&(?:#x([0-9a-f]+)|#(\d+)|(lt|gt|amp|quot|apos));/gi,
+    (_m, hex?: string, dec?: string, named?: string) => {
+      if (named) return NAMED_ENTITIES[named.toLowerCase()] ?? "";
+      const code = hex ? Number.parseInt(hex, 16) : Number(dec);
+      if (!Number.isFinite(code) || code < 0 || code > 0x10ffff) return "";
+      try {
+        return String.fromCodePoint(code);
+      } catch {
+        return "";
+      }
+    },
+  );
+}
+
+function parseCorpRecordBlock(body: string): CorpRecord | null {
+  const fields: Record<string, string | undefined> = {};
+  FIELD_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = FIELD_RE.exec(body)) !== null) {
+    const val = decodeXmlEntities(match[2]).trim();
+    if (val) fields[match[1]] = val;
+  }
+  if (!fields.corp_code || !fields.corp_name) return null;
+  return {
+    corp_code: fields.corp_code,
+    corp_name: fields.corp_name,
+    corp_eng_name: fields.corp_eng_name,
+    stock_code: fields.stock_code,
+    modify_date: fields.modify_date,
+  };
+}
+
+/**
+ * CORPCODE.xml 스트림에서 `<list>...</list>` 레코드를 청크 경계에 안전하게 증분 파싱한다.
+ * 태그·엔티티·멀티바이트 UTF-8 문자가 청크 사이에서 잘려도 유실 없이 복원한다.
+ */
+export async function streamCorpCodeXml(
+  stream: Readable,
+  onRecord: (record: CorpRecord) => void,
+): Promise<number> {
+  const decoder = new StringDecoder("utf8");
+  let buf = "";
+  let count = 0;
+
+  const drain = (isFinal: boolean) => {
+    let cursor = 0;
+    while (true) {
+      const start = buf.indexOf("<list>", cursor);
+      if (start === -1) {
+        if (!isFinal) {
+          // "<list>" 시작 태그가 청크 끝에서 잘린 경우 최대 5글자까지 보존한다.
+          const lastLt = buf.lastIndexOf("<");
+          buf = lastLt >= cursor && buf.length - lastLt < 8 ? buf.slice(lastLt) : "";
+        } else {
+          buf = "";
+        }
+        return;
+      }
+      const end = buf.indexOf("</list>", start + 6);
+      if (end === -1) {
+        buf = buf.slice(start);
+        return;
+      }
+      const rec = parseCorpRecordBlock(buf.slice(start + 6, end));
+      if (rec) {
+        onRecord(rec);
+        count++;
+      }
+      cursor = end + 7;
+    }
+  };
+
+  for await (const chunk of stream) {
+    const text = typeof chunk === "string" ? chunk : decoder.write(chunk as Buffer);
+    if (text) {
+      buf += text;
+      drain(false);
+    }
+  }
+  const tail = decoder.end();
+  if (tail) buf += tail;
+  drain(true);
+  return count;
+}
 
 export class CorpCodeResolver {
   private readonly cacheDir: string;
@@ -104,10 +211,9 @@ export class CorpCodeResolver {
       }
       throw err;
     }
-    const xml = await extractCorpCodeXml(zipBuf);
-    const records = parseCorpCodeXml(xml);
-    console.error(`[corp-code] ${records.length}개 회사 적재 중...`);
-    this.db = buildDatabase(this.dbPath, records);
+
+    console.error("[corp-code] 스트리밍 파싱 및 SQLite 적재 중...");
+    this.db = await buildDatabaseFromZipStream(this.dbPath, zipBuf);
     console.error("[corp-code] 준비 완료");
   }
 
@@ -238,44 +344,74 @@ function normalize(row: CorpRecord): CorpRecord {
   };
 }
 
-async function extractCorpCodeXml(zipBuf: Buffer): Promise<string> {
-  // corp_code 전량 덤프는 현재 ~30MB 수준. 장기 성장 대비 총 300MB · 단일 300MB 허용.
-  const entries = await safeUnzipToMemory(zipBuf, {
-    maxTotalBytes: 300 * 1024 * 1024,
-    maxEntryBytes: 300 * 1024 * 1024,
-    maxEntries: 16,
-    filter: (name) => /CORPCODE\.xml$/i.test(name),
-  });
-  const hit = entries[0];
-  if (!hit) throw new Error("CORPCODE.xml not found in zip");
-  return hit.data.toString("utf8");
-}
+function openCorpCodeZipStream(
+  zipBuf: Buffer,
+  maxEntryBytes = MAX_CORPCODE_ENTRY_BYTES,
+  maxEntries = MAX_CORPCODE_ZIP_ENTRIES,
+): Promise<{ stream: Readable; cleanup: () => void }> {
+  return new Promise((resolvePromise, rejectPromise) => {
+    yauzl.fromBuffer(zipBuf, { lazyEntries: true }, (err, zip) => {
+      if (err || !zip) return rejectPromise(err ?? new Error("zip open failed"));
+      let settled = false;
+      let entryCount = 0;
 
-function parseCorpCodeXml(xml: string): CorpRecord[] {
-  const doc = new DOMParser().parseFromString(xml, "text/xml");
-  const listEls = doc.getElementsByTagName("list");
-  const out: CorpRecord[] = [];
-  for (let i = 0; i < listEls.length; i++) {
-    const el = listEls[i];
-    const code = text(el, "corp_code");
-    const name = text(el, "corp_name");
-    if (!code || !name) continue;
-    out.push({
-      corp_code: code,
-      corp_name: name,
-      corp_eng_name: text(el, "corp_eng_name") || undefined,
-      stock_code: text(el, "stock_code") || undefined,
-      modify_date: text(el, "modify_date") || undefined,
+      const abort = (msg: string) => {
+        if (settled) return;
+        settled = true;
+        try {
+          zip.close();
+        } catch {
+          /* ignore */
+        }
+        rejectPromise(new Error(msg));
+      };
+
+      zip.on("entry", (entry: yauzl.Entry) => {
+        if (settled) return;
+        entryCount++;
+        if (entryCount > maxEntries) {
+          return abort(`safe-unzip: 엔트리 수 상한 초과 (>${maxEntries})`);
+        }
+        if (/\/$/.test(entry.fileName) || !/CORPCODE\.xml$/i.test(entry.fileName)) {
+          zip.readEntry();
+          return;
+        }
+        const declared = entry.uncompressedSize ?? 0;
+        if (declared > maxEntryBytes) {
+          return abort(`safe-unzip: 엔트리 크기 상한 초과: ${entry.fileName} (${declared} > ${maxEntryBytes})`);
+        }
+        zip.openReadStream(entry, (err2, stream) => {
+          if (err2 || !stream) {
+            return abort(`stream open failed: ${err2?.message ?? "unknown"}`);
+          }
+          let actualBytes = 0;
+          stream.on("data", (chunk: Buffer) => {
+            actualBytes += chunk.length;
+            if (actualBytes > maxEntryBytes) {
+              stream.destroy(new Error(`safe-unzip: 엔트리 실제 크기 상한 초과: ${entry.fileName}`));
+            }
+          });
+          settled = true;
+          resolvePromise({
+            stream,
+            cleanup: () => {
+              try {
+                zip.close();
+              } catch {
+                /* ignore */
+              }
+            },
+          });
+        });
+      });
+
+      zip.on("end", () => {
+        if (!settled) abort("CORPCODE.xml not found in zip");
+      });
+      zip.on("error", (e) => abort(`zip error: ${e.message}`));
+      zip.readEntry();
     });
-  }
-  return out;
-}
-
-// xmldom 의 Element 타입을 직접 쓰지 않고 duck-typing 으로 접근.
-// DOM lib 을 tsconfig 에 포함시키지 않아 전역 Element 가 없음.
-function text(parent: { getElementsByTagName(tag: string): { length: number; [i: number]: { textContent: string | null } } }, tag: string): string {
-  const t = parent.getElementsByTagName(tag)[0]?.textContent ?? "";
-  return t.trim();
+  });
 }
 
 /** 실패해도 무시하는 삭제 — 임시 파일 정리와 옛 판본이 남긴 WAL 사이드카 청소에만 쓴다. */
@@ -288,38 +424,40 @@ function discard(path: string): void {
 }
 
 /**
- * 캐시 DB 를 새로 만든다.
- *
- * 목적지에 바로 쓰지 않고 임시 파일에 완성한 뒤 원자적으로 옮긴다. MCP 서버는 여러 개가
- * 동시에 뜰 수 있고(클라이언트에 따라 기동 때마다 두 개를 띄운다), 그 인스턴스들이 같은
- * 캐시 디렉터리를 공유한다. 목적지에서 바로 작업하면 두 인스턴스가 같은 파일을 두고 다투다
- * 한쪽이 SqliteError 로 죽고, 그 예외가 프로세스를 통째로 내려 서버 연결이 끊긴다.
- * 교체에서 지더라도 상대가 만들어 둔 DB 가 같은 덤프에서 나온 것이므로 그대로 쓴다.
+ * ZIP 스트림에서 CORPCODE.xml 을 직접 읽어 임시 캐시 DB 에 배치 적재한 뒤 원자적으로 교체한다.
+ * 전체 XML 문자열이나 12만 건 JS 배열·DOM 트리를 메모리에 보유하지 않는다.
  */
-function buildDatabase(path: string, records: CorpRecord[]): Database.Database {
+async function buildDatabaseFromZipStream(
+  path: string,
+  zipBuf: Buffer,
+): Promise<Database.Database> {
+  const { stream, cleanup } = await openCorpCodeZipStream(zipBuf);
   const tmpPath = `${path}.tmp-${process.pid}-${randomUUID()}`;
   let db: Database.Database | null = null;
+  let total = 0;
+
   try {
     db = new Database(tmpPath);
     // WAL 을 쓰지 않는다 — 사이드카가 없어야 교체가 파일 하나로 끝난다.
     db.pragma("journal_mode = DELETE");
+    db.pragma("synchronous = OFF");
+    db.pragma("temp_store = MEMORY");
     db.exec(`
-    CREATE TABLE corps (
-      corp_code TEXT PRIMARY KEY,
-      corp_name TEXT NOT NULL,
-      corp_eng_name TEXT,
-      stock_code TEXT,
-      modify_date TEXT
-    );
-    CREATE INDEX idx_corps_name ON corps(corp_name);
-    CREATE INDEX idx_corps_stock ON corps(stock_code) WHERE stock_code IS NOT NULL AND stock_code != '';
-    CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-  `);
+      CREATE TABLE corps (
+        corp_code TEXT PRIMARY KEY,
+        corp_name TEXT NOT NULL,
+        corp_eng_name TEXT,
+        stock_code TEXT,
+        modify_date TEXT
+      );
+      CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    `);
+
     const insert = db.prepare(
       `INSERT OR REPLACE INTO corps (corp_code, corp_name, corp_eng_name, stock_code, modify_date)
-     VALUES (?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?)`,
     );
-    const tx = db.transaction((items: CorpRecord[]) => {
+    const flushBatch = db.transaction((items: CorpRecord[]) => {
       for (const r of items) {
         insert.run(
           r.corp_code,
@@ -330,12 +468,35 @@ function buildDatabase(path: string, records: CorpRecord[]): Database.Database {
         );
       }
     });
-    tx(records);
+
+    let batch: CorpRecord[] = [];
+    total = await streamCorpCodeXml(stream, (record) => {
+      batch.push(record);
+      if (batch.length >= SQLITE_BATCH_SIZE) {
+        flushBatch(batch);
+        batch = [];
+      }
+    });
+    if (batch.length > 0) {
+      flushBatch(batch);
+      batch = [];
+    }
+
+    // 형식이 바뀌어 레코드를 하나도 못 읽은 경우 빈 목록을 24시간 캐시하지 않는다.
+    if (total === 0) {
+      throw new Error("CORPCODE.xml 에서 회사를 읽지 못했습니다.");
+    }
+
+    console.error(`[corp-code] ${total}개 회사 적재 완료, 인덱스 생성 중...`);
+    db.exec(`
+      CREATE INDEX idx_corps_name ON corps(corp_name);
+      CREATE INDEX idx_corps_stock ON corps(stock_code) WHERE stock_code IS NOT NULL AND stock_code != '';
+    `);
     db.prepare("INSERT OR REPLACE INTO meta(key, value) VALUES('updated_at', ?)").run(
       String(Date.now()),
     );
     db.prepare("INSERT OR REPLACE INTO meta(key, value) VALUES('count', ?)").run(
-      String(records.length),
+      String(total),
     );
     db.close();
     db = null;
@@ -349,6 +510,8 @@ function buildDatabase(path: string, records: CorpRecord[]): Database.Database {
     }
     discard(tmpPath);
     throw err;
+  } finally {
+    cleanup();
   }
 
   try {
