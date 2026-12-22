@@ -144,16 +144,17 @@ function crc32(buf: Buffer): number {
   return (c ^ 0xffffffff) >>> 0;
 }
 
-function makeSingleZip(filename: string, contentBuf: Buffer): Buffer {
+/** method: 8 = deflate, 0 = 압축 안 함 */
+function makeSingleZip(filename: string, contentBuf: Buffer, method = 8): Buffer {
   const nameBuf = Buffer.from(filename, "utf8");
-  const compressed = deflateRawSync(contentBuf);
+  const compressed = method === 0 ? contentBuf : deflateRawSync(contentBuf);
   const crc = crc32(contentBuf);
 
   const lfh = Buffer.alloc(30 + nameBuf.length);
   lfh.writeUInt32LE(0x04034b50, 0);
   lfh.writeUInt16LE(20, 4);
   lfh.writeUInt16LE(0x0800, 6);
-  lfh.writeUInt16LE(8, 8);
+  lfh.writeUInt16LE(method, 8);
   lfh.writeUInt32LE(crc, 14);
   lfh.writeUInt32LE(compressed.length, 18);
   lfh.writeUInt32LE(contentBuf.length, 22);
@@ -165,7 +166,7 @@ function makeSingleZip(filename: string, contentBuf: Buffer): Buffer {
   cdh.writeUInt16LE(20, 4);
   cdh.writeUInt16LE(20, 6);
   cdh.writeUInt16LE(0x0800, 8);
-  cdh.writeUInt16LE(8, 10);
+  cdh.writeUInt16LE(method, 10);
   cdh.writeUInt32LE(crc, 16);
   cdh.writeUInt32LE(compressed.length, 20);
   cdh.writeUInt32LE(contentBuf.length, 24);
@@ -241,6 +242,67 @@ describe("streamCorpCodeXml & 방어 검증", () => {
     ).rejects.toThrow(/읽지 못했습니다/);
     expect(existsSync(join(cacheDir, "corp_code.sqlite"))).toBe(false);
     expect(readdirSync(cacheDir).filter((f) => f.includes(".tmp-"))).toEqual([]);
+  });
+
+  /** 덤프 한 벌을 적재해 삼성전자를 찾아본다. */
+  async function load(zip: Buffer): Promise<string | undefined> {
+    const resolver = new CorpCodeResolver({ cacheDir, forceRefresh: true });
+    await resolver.init({ getZip: async () => zip } as unknown as DartClient);
+    return resolver.search("삼성전자")[0]?.corp_code;
+  }
+  const record = (code: string, name: string) =>
+    `<list><corp_code>${code}</corp_code><corp_name>${name}</corp_name><stock_code> </stock_code></list>\n`;
+  const dump = (body: string) =>
+    Buffer.from(`<?xml version="1.0" encoding="UTF-8"?>\n<result>\n${body}</result>\n`, "utf8");
+
+  it("압축하지 않은 ZIP 도 읽는다", async () => {
+    expect(await load(makeSingleZip("CORPCODE.xml", dump(record("00126380", "삼성전자")), 0))).toBe("00126380");
+  });
+
+  it("CDATA 와 주석이 든 회사를 빠뜨리지 않는다", async () => {
+    const out: CorpRecord[] = [];
+    const xml = dump(
+      record("00000001", "<![CDATA[가 & 나 <다>]]>") +
+        record("00000002", "라<!-- <corp_name>바</corp_name> -->마"),
+    );
+    expect(await streamCorpCodeXml(PassThrough.from([xml]), (r) => out.push(r))).toBe(2);
+    expect(out.map((r) => r.corp_name)).toEqual(["가 & 나 <다>", "라마"]);
+  });
+
+  it("중간에 끊긴 덤프는 앞부분만 싣지 않고 오류를 던진다", async () => {
+    const xml = dump(record("00126380", "삼성전자") + record("00266961", "NAVER"));
+    const cuts = [xml.indexOf("NAVER") + 2, xml.indexOf("</list>") + 9, xml.lastIndexOf("</corp_name>") + 12];
+    for (const cut of cuts) {
+      await expect(load(makeSingleZip("CORPCODE.xml", xml.subarray(0, cut)))).rejects.toThrow(/중간에 끊겼습니다/);
+    }
+    expect(readdirSync(cacheDir)).toEqual([]);
+  });
+
+  it("레코드가 끝나지 않는 덤프를 끝까지 모으지 않는다", async () => {
+    const chunk = Buffer.alloc(64 * 1024, "a");
+    let read = 0;
+    const endless = PassThrough.from(
+      (function* () {
+        yield Buffer.from("<result><list>");
+        for (; read < 1000; read++) yield chunk;
+      })(),
+    );
+    await expect(streamCorpCodeXml(endless, () => {})).rejects.toThrow(/형식이 다릅니다/);
+    expect(read).toBeLessThan(50);
+  });
+
+  it("실제로 풀린 크기가 상한을 넘으면 멈춘다", async () => {
+    const xml = dump(record("00126380", "삼성전자"));
+    await expect(streamCorpCodeXml(PassThrough.from([xml]), () => {}, xml.length - 1)).rejects.toThrow(/상한 초과/);
+    await expect(streamCorpCodeXml(PassThrough.from([xml]), () => {}, xml.length)).resolves.toBe(1);
+  });
+
+  it("새 덤프가 깨졌으면 만료된 캐시로 계속한다", async () => {
+    expect(await load(zipFixture)).toBe("00126380");
+    for (const bad of ["<result></result>", "<result><list><corp_code>00000001</corp_code>"]) {
+      expect(await load(makeSingleZip("CORPCODE.xml", Buffer.from(bad, "utf8")))).toBe("00126380");
+    }
+    expect(readdirSync(cacheDir)).toEqual(["corp_code.sqlite"]);
   });
 
   it("ZIP 에 CORPCODE.xml 이 없으면 거부한다", async () => {

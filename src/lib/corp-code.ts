@@ -7,7 +7,7 @@
  *
  * 최적화: 30MB 전체 XML 문자열과 DOM 트리를 메모리에 펼치지 않고,
  *         ZIP 엔트리 스트림에서 청크 단위로 `<list>` 레코드를 파싱해
- *         임시 SQLite 파일에 2,000건씩 배치 적재한 뒤 인덱스를 생성한다.
+ *         임시 SQLite 파일에 바로 적재한 뒤 인덱스를 생성한다.
  *
  * 엔드포인트: /api/corpCode.xml  (ZIP → CORPCODE.xml)
  * 레코드 형식: <list><corp_code>...</corp_code><corp_name>...</corp_name>
@@ -49,7 +49,8 @@ const STOCK_CODE_RE = /^\d{6}$/;
 // corp_code 전량 덤프는 현재 ~30MB 수준. 장기 성장 대비 300MB 상한 적용 (ZIP bomb 방어).
 const MAX_CORPCODE_ENTRY_BYTES = 300 * 1024 * 1024;
 const MAX_CORPCODE_ZIP_ENTRIES = 16;
-const SQLITE_BATCH_SIZE = 2000;
+// 레코드 하나는 1KB 도 안 된다. 이 길이까지 레코드가 끝나지 않으면 형식이 다른 덤프다.
+const MAX_RECORD_CHARS = 64 * 1024;
 
 // 영문 corp_name 으로 등록된 한국 상장사 — 한글 query 로 LIKE 매칭이 안 되어
 // 자회사로 잘못 resolve 되는 케이스 방어. corp_code 는 OpenDART corpCode.xml 검증 필요.
@@ -86,6 +87,14 @@ export function decodeXmlEntities(input: string): string {
 }
 
 function parseCorpRecordBlock(body: string): CorpRecord | null {
+  // 지금 덤프에는 없지만 CDATA·주석이 들어와도 회사를 빠뜨리지 않는다.
+  if (body.includes("<!")) {
+    body = body
+      .replace(/<!--[\s\S]*?-->/g, "")
+      .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, (_m, t: string) =>
+        t.replace(/&/g, "&amp;").replace(/</g, "&lt;"),
+      );
+  }
   const fields: Record<string, string | undefined> = {};
   FIELD_RE.lastIndex = 0;
   let match: RegExpExecArray | null;
@@ -106,32 +115,29 @@ function parseCorpRecordBlock(body: string): CorpRecord | null {
 /**
  * CORPCODE.xml 스트림에서 `<list>...</list>` 레코드를 청크 경계에 안전하게 증분 파싱한다.
  * 태그·엔티티·멀티바이트 UTF-8 문자가 청크 사이에서 잘려도 유실 없이 복원한다.
+ * 끝까지 오지 않은 덤프는 오류로 끝낸다. 앞부분만 실은 목록이 24시간 캐시되지 않게 한다.
  */
 export async function streamCorpCodeXml(
   stream: Readable,
   onRecord: (record: CorpRecord) => void,
+  maxBytes = MAX_CORPCODE_ENTRY_BYTES,
 ): Promise<number> {
   const decoder = new StringDecoder("utf8");
   let buf = "";
+  let bytes = 0;
   let count = 0;
 
-  const drain = (isFinal: boolean) => {
+  const drain = () => {
     let cursor = 0;
     while (true) {
       const start = buf.indexOf("<list>", cursor);
-      if (start === -1) {
-        if (!isFinal) {
-          // "<list>" 시작 태그가 청크 끝에서 잘린 경우 최대 5글자까지 보존한다.
-          const lastLt = buf.lastIndexOf("<");
-          buf = lastLt >= cursor && buf.length - lastLt < 8 ? buf.slice(lastLt) : "";
-        } else {
-          buf = "";
-        }
-        return;
-      }
-      const end = buf.indexOf("</list>", start + 6);
+      const end = start === -1 ? -1 : buf.indexOf("</list>", start + 6);
       if (end === -1) {
-        buf = buf.slice(start);
+        // 아직 안 끝난 레코드와 잘린 "<list>" 태그는 다음 청크와 합쳐서 읽는다.
+        buf = buf.slice(start === -1 ? cursor : start);
+        if (buf.length > MAX_RECORD_CHARS) {
+          throw new Error("CORPCODE.xml 형식이 다릅니다 (<list> 레코드가 끝나지 않음).");
+        }
         return;
       }
       const rec = parseCorpRecordBlock(buf.slice(start + 6, end));
@@ -144,15 +150,19 @@ export async function streamCorpCodeXml(
   };
 
   for await (const chunk of stream) {
-    const text = typeof chunk === "string" ? chunk : decoder.write(chunk as Buffer);
-    if (text) {
-      buf += text;
-      drain(false);
+    // 실제로 풀린 크기는 여기서 확인한다. "data" 리스너를 따로 달면 스트림이 먼저 흘러
+    // 압축하지 않은 ZIP 의 내용을 놓친다.
+    bytes += (chunk as Buffer).length;
+    if (bytes > maxBytes) {
+      throw new Error(`safe-unzip: 엔트리 실제 크기 상한 초과: CORPCODE.xml (>${maxBytes})`);
     }
+    buf += decoder.write(chunk as Buffer);
+    drain();
   }
-  const tail = decoder.end();
-  if (tail) buf += tail;
-  drain(true);
+  // 끝까지 온 덤프는 최상위 요소를 닫는 태그로 끝난다.
+  if (buf.startsWith("<list>") || !/<\/\w+>\s*$/.test(buf + decoder.end())) {
+    throw new Error("CORPCODE.xml 이 중간에 끊겼습니다.");
+  }
   return count;
 }
 
@@ -195,25 +205,23 @@ export class CorpCodeResolver {
     }
 
     console.error("[corp-code] 덤프 다운로드 중... (수 초 소요)");
-    let zipBuf: Buffer;
     try {
-      zipBuf = await client.getZip("corpCode.xml");
+      const zipBuf = await client.getZip("corpCode.xml");
+      console.error("[corp-code] 스트리밍 파싱 및 SQLite 적재 중...");
+      this.db = await buildDatabaseFromZipStream(this.dbPath, zipBuf);
     } catch (err) {
-      // DART 점검(status 800)·장애 때는 만료된 캐시라도 쓴다. 다음 기동 때 다시 받는다.
+      // DART 점검(status 800)·장애·깨진 덤프 때는 만료된 캐시라도 쓴다. 다음 기동 때 다시 받는다.
       const stale = this.openStaleCache();
       if (stale) {
         this.db = stale;
         console.error(
-          "[corp-code] 덤프 다운로드 실패, 만료된 캐시로 진행:",
+          "[corp-code] 덤프 갱신 실패, 만료된 캐시로 진행:",
           err instanceof Error ? err.message : err,
         );
         return;
       }
       throw err;
     }
-
-    console.error("[corp-code] 스트리밍 파싱 및 SQLite 적재 중...");
-    this.db = await buildDatabaseFromZipStream(this.dbPath, zipBuf);
     console.error("[corp-code] 준비 완료");
   }
 
@@ -384,13 +392,6 @@ function openCorpCodeZipStream(
           if (err2 || !stream) {
             return abort(`stream open failed: ${err2?.message ?? "unknown"}`);
           }
-          let actualBytes = 0;
-          stream.on("data", (chunk: Buffer) => {
-            actualBytes += chunk.length;
-            if (actualBytes > maxEntryBytes) {
-              stream.destroy(new Error(`safe-unzip: 엔트리 실제 크기 상한 초과: ${entry.fileName}`));
-            }
-          });
           settled = true;
           resolvePromise({
             stream,
@@ -424,8 +425,14 @@ function discard(path: string): void {
 }
 
 /**
- * ZIP 스트림에서 CORPCODE.xml 을 직접 읽어 임시 캐시 DB 에 배치 적재한 뒤 원자적으로 교체한다.
+ * ZIP 스트림에서 CORPCODE.xml 을 직접 읽어 임시 캐시 DB 에 적재한 뒤 원자적으로 교체한다.
  * 전체 XML 문자열이나 12만 건 JS 배열·DOM 트리를 메모리에 보유하지 않는다.
+ *
+ * 목적지에 바로 쓰지 않는 이유: MCP 서버는 여러 개가 동시에 뜰 수 있고(클라이언트에 따라 기동
+ * 때마다 두 개를 띄운다), 그 인스턴스들이 같은 캐시 디렉터리를 공유한다. 목적지에서 바로 작업하면
+ * 두 인스턴스가 같은 파일을 두고 다투다 한쪽이 SqliteError 로 죽고, 그 예외가 프로세스를 통째로
+ * 내려 서버 연결이 끊긴다. 교체에서 지더라도 상대가 만들어 둔 DB 가 같은 덤프에서 나온 것이므로
+ * 그대로 쓴다.
  */
 async function buildDatabaseFromZipStream(
   path: string,
@@ -440,9 +447,9 @@ async function buildDatabaseFromZipStream(
     db = new Database(tmpPath);
     // WAL 을 쓰지 않는다 — 사이드카가 없어야 교체가 파일 하나로 끝난다.
     db.pragma("journal_mode = DELETE");
-    db.pragma("synchronous = OFF");
-    db.pragma("temp_store = MEMORY");
+    // 트랜잭션 하나로 묶어 디스크 동기화를 한 번만 한다. 캐시를 넘치는 쪽은 SQLite 가 파일로 내보낸다.
     db.exec(`
+      BEGIN;
       CREATE TABLE corps (
         corp_code TEXT PRIMARY KEY,
         corp_name TEXT NOT NULL,
@@ -457,30 +464,15 @@ async function buildDatabaseFromZipStream(
       `INSERT OR REPLACE INTO corps (corp_code, corp_name, corp_eng_name, stock_code, modify_date)
        VALUES (?, ?, ?, ?, ?)`,
     );
-    const flushBatch = db.transaction((items: CorpRecord[]) => {
-      for (const r of items) {
-        insert.run(
-          r.corp_code,
-          r.corp_name,
-          r.corp_eng_name ?? null,
-          r.stock_code ?? null,
-          r.modify_date ?? null,
-        );
-      }
+    total = await streamCorpCodeXml(stream, (r) => {
+      insert.run(
+        r.corp_code,
+        r.corp_name,
+        r.corp_eng_name ?? null,
+        r.stock_code ?? null,
+        r.modify_date ?? null,
+      );
     });
-
-    let batch: CorpRecord[] = [];
-    total = await streamCorpCodeXml(stream, (record) => {
-      batch.push(record);
-      if (batch.length >= SQLITE_BATCH_SIZE) {
-        flushBatch(batch);
-        batch = [];
-      }
-    });
-    if (batch.length > 0) {
-      flushBatch(batch);
-      batch = [];
-    }
 
     // 형식이 바뀌어 레코드를 하나도 못 읽은 경우 빈 목록을 24시간 캐시하지 않는다.
     if (total === 0) {
@@ -498,6 +490,7 @@ async function buildDatabaseFromZipStream(
     db.prepare("INSERT OR REPLACE INTO meta(key, value) VALUES('count', ?)").run(
       String(total),
     );
+    db.exec("COMMIT");
     db.close();
     db = null;
   } catch (err) {

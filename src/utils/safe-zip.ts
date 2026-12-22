@@ -9,8 +9,7 @@
  *   - maxEntryBytes: 100MB  (단일 파일)
  *   - maxEntries:    5000
  *
- * 예외: corp_code 전량 덤프는 ~30MB xml 하나 → 기본 한도 안이지만 혹시 증가해도
- *       `options.maxTotalBytes` 로 호출자가 상향 가능.
+ * corp_code 전량 덤프는 여기를 거치지 않고 스트림으로 읽는다 (lib/corp-code.ts).
  */
 
 import { mkdirSync, writeFileSync } from "node:fs";
