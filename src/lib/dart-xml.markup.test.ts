@@ -1,0 +1,84 @@
+import { expect, it } from "vitest";
+import type { ToolCtx } from "../tools/_helpers.js";
+import { downloadDocumentTool } from "../tools/download-document.js";
+import { dartXmlToMarkdown } from "./dart-xml.js";
+
+/** XML 한 건을 담은, 압축하지 않은 ZIP */
+function zipOf(text: string) {
+  const xml = Buffer.from(text);
+  const head = (sig: number, extra: number[]) => {
+    const b = Buffer.alloc(26);
+    b.writeUInt16LE(20, 0);
+    b.writeUInt32LE(xml.length, 14);
+    b.writeUInt32LE(xml.length, 18);
+    b.writeUInt16LE(5, 22);
+    const s = Buffer.alloc(4);
+    s.writeUInt32LE(sig);
+    return Buffer.concat([s, Buffer.from(extra), b]);
+  };
+  const local = Buffer.concat([head(0x04034b50, []), Buffer.from("a.xml"), xml]);
+  const central = Buffer.concat([head(0x02014b50, [20, 0]), Buffer.alloc(14), Buffer.from("a.xml")]);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50);
+  end.writeUInt16LE(1, 8);
+  end.writeUInt16LE(1, 10);
+  end.writeUInt32LE(central.length, 12);
+  end.writeUInt32LE(local.length, 16);
+  return Buffer.concat([local, central, end]);
+}
+const doc = (body: string) => `<?xml version="1.0"?>\n<DOCUMENT><BODY>${body}</BODY></DOCUMENT>`;
+
+// 2024 사업보고서에서 옮긴 모양이다. 하나만 있어도 문서 전체가 빈 글이 됐다.
+it.each([
+  ["대표 게임 <BGMI>의 매출", "게임 이름 (크래프톤)"],
+  ["<TOP100> 순위", "차트 이름"],
+  ["준중형(<60k €)부문", "부등호 (현대차)"],
+  ["<이사ㆍ감사> 전체", "한글"],
+  ["< 시장점유율 추이 >", "공백으로 시작"],
+])("글자로 쓴 꺾쇠를 살린다: %s", (text) => {
+  const md = dartXmlToMarkdown(doc(`<P>앞</P><TABLE><TR><TD>${text}</TD><TD>1</TD></TR></TABLE><P>뒤</P>`));
+  expect(md).toContain(`| ${text} | 1 |`);
+  expect(md).toMatch(/^앞[\s\S]*뒤$/);
+});
+
+it.each([
+  'ENG="Other receivables and others""', // 현대차
+  'ENG=""\\Unlisted Equity Securities and Others" VALIGN="MIDDLE"', // 카카오
+  'ENG="Less than 1 year (<1) > 0"',
+])("영문 라벨의 따옴표가 어긋나도 읽고 병합 칸을 지킨다: %s", (attr) => {
+  const md = dartXmlToMarkdown(
+    doc(`<TABLE><TR><TH ${attr} COLSPAN="2">미수금</TH></TR><TR><TD>1</TD><TD>2</TD></TR></TABLE>`),
+  );
+  expect(md).toBe("| 미수금 |  |\n| --- | --- |\n| 1 | 2 |");
+});
+
+it("거래소 공시(HTML)의 닫지 않는 태그와 작은따옴표 병합 칸을 읽는다", () => {
+  const html =
+    '<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN" "http://www.w3.org/TR/html4/loose.dtd">\n<html><head><meta content="gdi" http-equiv="X-UA"><STYLE>.xforms { font-size: 10px }</STYLE><title>제목</title><SCRIPT>f()</SCRIPT></head>' +
+    "<body><P>주식분할 결정</P><table><tr><td colspan='2'>가<br>나</td></tr><tr><td>1</td><td>2</td></tr></table></body></html>";
+  expect(dartXmlToMarkdown(html)).toBe("## 제목\n\n주식분할 결정\n\n| 가 나 |  |\n| --- | --- |\n| 1 | 2 |");
+});
+
+it("스스로 닫는 태그와 주석, CDATA 는 그대로 읽는다", () => {
+  expect(dartXmlToMarkdown(doc("<!-- <X> --><P>가<BR/>나 <![CDATA[<다>]]></P>"))).toBe("가 나 <다>");
+});
+
+it("해석하지 못한 파일을 download_document 가 warning 으로 알린다", async () => {
+  const zip = zipOf("<DOCUMENT><P>가</DOCUMENT></P>"); // 태그가 엇갈렸다
+  const ctx = { client: { getZip: async () => zip } } as unknown as ToolCtx;
+  const r = (await downloadDocumentTool.handler({ rcept_no: "20240101000001" }, ctx)) as any;
+  expect(r).toMatchObject({ char_count: 0, warning: expect.stringContaining("a.xml") });
+});
+
+it("태그처럼 보이는 글이 길게 이어져도 바로 끝난다", () => {
+  const started = Date.now();
+  dartXmlToMarkdown(doc(`<P>${'< a b="2" '.repeat(20_000)}<X ${'b="2" '.repeat(20_000)}</P>`));
+  expect(Date.now() - started).toBeLessThan(1000);
+});
+
+it("format=text 도 글자로 쓴 꺾쇠를 양쪽 다 살린다", async () => {
+  const zip = zipOf("<DOCUMENT><STYLE>.a { }</STYLE><P>&lt;당기&gt; <BGMI></P></DOCUMENT>");
+  const ctx = { client: { getZip: async () => zip } } as unknown as ToolCtx;
+  const r = (await downloadDocumentTool.handler({ rcept_no: "20240101000001", format: "text" }, ctx)) as any;
+  expect(r.content).toBe("<당기> <BGMI>");
+});
