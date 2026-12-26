@@ -148,9 +148,10 @@ Buffett's *"is management buying with their own money?"* quantified in one call.
 → `disclosure_anomaly(corp="카카오")`
 
 ```
-Kakao (2023-04 ~ 2026-04): ⚠️ WARNING, score 40/100
-- Amendment filings 167/509 (32.8%)  ← over 20% threshold, +30 pts
-- Capital stress filings: 5           ← +10 pts
+Kakao (2023-12 ~ 2026-12): ⚠️ WARNING, score 60/100
+- Amendment filings 174/580 (30.0%)        ← over 20% threshold, +30 pts
+- Auditor changed once (Samil → Samjong)   ← +20 pts; may be a mandatory rotation
+- Capital stress filings: 18                ← +10 pts
 - verdict: warning
 ```
 
@@ -164,9 +165,9 @@ Four axes (amendments / auditor churn / non-clean opinion / capital stress) → 
 
 ```
 Periods: current 2023-12-31 / prior 2022-12-31 / prior-prior 2021-12-31
-Account rows: BS 52 · IS 18 · CF 12 (vs 17/13/7 in whitelist mode — 3× more)
-Markdown size: 8,905 chars (6MB XBRL → 99.85% reduction)
-Calc validation: ✅ all balanced (0 violations)
+Account rows: BS 52 · IS 18 · CF 39 (vs 17/13/7 in whitelist mode, over 3× more)
+Markdown size: 11,628 chars (6MB XBRL → 99.8% reduction)
+Calc validation: ✅ 72 totals checked, none off by more than 0.1% or 5 KRW
 Taxonomy: 10 presentation roles · 8 calculation roles
 Elapsed: 615ms
 ```
@@ -181,8 +182,8 @@ Elapsed: 615ms
 
 ```
 Shinhan 2025 annual (rcept_no=20260318000826)
-BS 44 rows · IS 49 rows
-3 calc-validation violations (financial-industry-specific items)
+BS 44 rows · IS 49 rows · CF 91 rows
+Calc validation: 48 totals checked, 0 mismatches
 → DX-prefix (financial holding) taxonomy handled without code changes
 ```
 
