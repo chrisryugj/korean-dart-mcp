@@ -136,12 +136,28 @@ async function fetchEvent(
   }
 }
 
-/** DART 응답 rcept_dt (접수일자) 을 YYYY-MM-DD 로 변환. YYYYMMDD / YYYY-MM-DD 모두 수용. */
-function pickEventDate(item: Record<string, string>): string {
-  const d = item.rcept_dt || item.ctrt_cnsdt || item.fd_dcsn_cnsdt || "";
-  const digits = d.replace(/\D/g, "");
-  const m = /^(\d{4})(\d{2})(\d{2})$/.exec(digits);
-  return m ? `${m[1]}-${m[2]}-${m[3]}` : d;
+/** "2024년 02월 14일" / YYYYMMDD / YYYY-MM-DD → YYYY-MM-DD. 날짜가 아니면 null. */
+function toIsoDate(text: string | undefined): string | null {
+  const m = /^(\d{4})(\d{2})(\d{2})$/.exec((text ?? "").replace(/\D/g, ""));
+  return m ? `${m[1]}-${m[2]}-${m[3]}` : null;
+}
+
+/**
+ * 사건 날짜. DS005 응답에는 rcept_dt 가 없으므로 결정일을 쓴다.
+ * 정정공시가 나오면 rcept_no 가 정정본 번호로 바뀐다. 2022년 결정을 2026년에 정정하면 2026… 으로
+ * 시작하므로, 접수번호 앞 8자리는 결정일이 없을 때만 쓴다.
+ */
+export function pickEventDate(item: Record<string, string>): string {
+  return (
+    toIsoDate(item.rcept_dt) ??
+    toIsoDate(item.bddd) ?? // 이사회결의일(결정일)
+    toIsoDate(item.aq_dd) ?? // 자기주식 취득결정일
+    toIsoDate(item.dp_dd) ?? // 자기주식 처분결정일
+    toIsoDate(item.ctrt_cnsdt) ??
+    toIsoDate(item.fd_dcsn_cnsdt) ??
+    toIsoDate(item.rcept_no?.slice(0, 8)) ??
+    ""
+  );
 }
 
 export const getCorporateEventTool = defineTool({
