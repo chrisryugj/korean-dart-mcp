@@ -65,6 +65,7 @@ export const downloadDocumentTool = defineTool({
         return normalizeMarkup(xml)
           .replace(/<[^>]+>/g, " ")
           .replace(/&lt;/g, "<")
+          .replace(/&gt;/g, ">")
           .replace(/\s+/g, " ")
           .trim();
       }

@@ -40,8 +40,7 @@ const SKIP_TAGS = new Set([
   "IMG-CAPTION",
   // LIBRARY 는 넣지 말 것 — 감사보고서·재무제표 4종 같은 본문을 감싸는 컨테이너다 (#3).
   "FORMULA-VERSION",
-  "HEAD", // 거래소 공시(HTML)의 제목·스타일
-  "STYLE",
+  "STYLE", // 거래소 공시(HTML)
   "SCRIPT",
 ]);
 
