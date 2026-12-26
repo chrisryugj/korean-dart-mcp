@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { calendarDay, defineTool, failureCause, hasDartError, resolveCorp, statusCause } from "./_helpers.js";
+import { calendarDay, defineTool, failureCause, hasDartError, resolveCorp, statusCause, writtenDay } from "./_helpers.js";
 
 const FILING: Record<string, { endpoint: string; ko: string }> = {
   equity: { endpoint: "estkRs", ko: "지분증권" },
@@ -179,11 +179,12 @@ export const getSecuritiesFilingTool = defineTool({
     "partial이 참이면 누락 또는 응답 이상에 관한 warning을 확인하세요.",
   input: Input,
   handler: async (ctx, args) => {
-    const bgn_de = calendarDay(args.begin);
-    const end_de = args.end === undefined ? bgn_de : calendarDay(args.end);
+    const bgn_de = writtenDay(args.begin);
+    const end_de = args.end === undefined ? bgn_de : writtenDay(args.end);
     if (!bgn_de) throw new Error("유효한 달력 날짜를 시작일로 입력하세요.");
     if (!end_de) throw new Error("유효한 달력 날짜를 종료일로 입력하세요.");
-    if (bgn_de < "20150101" || end_de < "20150101") throw new Error("증권신고서는 2015년부터 조회할 수 있습니다.");
+    // 시작일이 2015년 전이어도 DART 는 2015년부터의 자료를 준다.
+    if (end_de < "20150101") throw new Error("증권신고서는 2015년부터 조회할 수 있습니다.");
     if (bgn_de > end_de) throw new Error("시작일이 종료일보다 늦습니다.");
 
     const record = resolveCorp(ctx.resolver, args.corp);

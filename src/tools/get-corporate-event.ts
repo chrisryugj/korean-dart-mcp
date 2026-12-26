@@ -13,7 +13,7 @@
  */
 
 import { z } from "zod";
-import { calendarDay, defineTool, failureCause, hasDartError, resolveCorp, statusCause, type ToolCtx } from "./_helpers.js";
+import { calendarDay, defineTool, failureCause, hasDartError, resolveCorp, statusCause, writtenDay, type ToolCtx } from "./_helpers.js";
 
 const EVENT: Record<string, { endpoint: string; ko: string; capital: boolean }> = {
   // 부실/법적 이슈
@@ -88,8 +88,8 @@ const Input = z
       .describe(
         "timeline 모드용 수동 선택. 미지정 시 자본 관련 이벤트(capital=true) 전체 자동 선택",
       ),
-    start: z.string().optional().describe("시작일 (YYYY-MM-DD / YYYYMMDD)"),
-    end: z.string().optional().describe("종료일 (YYYY-MM-DD / YYYYMMDD)"),
+    start: z.string().optional().describe("시작일 (YYYY-MM-DD / YYYYMMDD). 생략하면 자료가 시작되는 2015-01-01"),
+    end: z.string().optional().describe("종료일 (YYYY-MM-DD / YYYYMMDD). 생략하면 오늘"),
   })
   .refine(
     (v) => v.mode !== "single" || !!v.event_type,
@@ -213,9 +213,7 @@ function summarize(sections: { type: string; coverage: string }[]) {
 }
 
 function toIsoDate(value: unknown): string | null {
-  if (typeof value !== "string") return null;
-  const m = /^(\d{4})\s*년\s*(\d{1,2})\s*월\s*(\d{1,2})\s*일$/.exec(value.trim());
-  const day = calendarDay(m ? m[1] + m[2].padStart(2, "0") + m[3].padStart(2, "0") : value);
+  const day = writtenDay(value);
   return day ? `${day.slice(0, 4)}-${day.slice(4, 6)}-${day.slice(6)}` : null;
 }
 
@@ -238,9 +236,10 @@ export function pickEventDate(item: Record<string, string>): string {
   return eventDate(item).date;
 }
 
-function periodDay(value: string | undefined): string | undefined {
-  if (value === undefined) return undefined;
-  const day = calendarDay(value);
+// DART 는 시작일과 종료일이 모두 있어야 답한다. 하나라도 빠지면 모든 유형이 오류(100)라 0건으로 보였다.
+function periodDay(value: string | undefined, omitted: string): string {
+  if (value === undefined) return omitted;
+  const day = writtenDay(value);
   if (!day) throw new Error("유효한 달력 날짜를 입력하세요.");
   return day;
 }
@@ -256,16 +255,17 @@ export const getCorporateEventTool = defineTool({
   input: Input,
   handler: async (ctx, args) => {
     const record = resolveCorp(ctx.resolver, args.corp);
-    const bgn_de = periodDay(args.start);
-    const end_de = periodDay(args.end);
-    if (bgn_de && end_de && bgn_de > end_de) throw new Error("시작일이 종료일보다 늦습니다.");
+    const today = new Date(Date.now() + 9 * 3600_000).toISOString().slice(0, 10).replace(/-/g, "");
+    const bgn_de = periodDay(args.start, "20150101");
+    const end_de = periodDay(args.end, today);
+    if (bgn_de > end_de) throw new Error("시작일이 종료일보다 늦습니다.");
 
     if (args.mode === "single") {
       const result = await fetchEvent(ctx, record.corp_code, args.event_type!, bgn_de, end_de);
       return {
         mode: "single",
         resolved: record,
-        period: { start: bgn_de ?? null, end: end_de ?? null },
+        period: { start: bgn_de, end: end_de },
         ...result,
         ...summarize([result]),
       };
@@ -300,7 +300,7 @@ export const getCorporateEventTool = defineTool({
     return {
       mode: "timeline",
       resolved: record,
-      period: { start: bgn_de ?? null, end: end_de ?? null },
+      period: { start: bgn_de, end: end_de },
       event_types: targets,
       ...summarize(sections),
       total_events: timeline.length,

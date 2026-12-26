@@ -326,6 +326,7 @@ export class CorpCodeResolver {
    *  - 8자리 숫자 → byCorpCode
    *  - 6자리 숫자 → byStockCode
    *  - 한글 별칭 → 회사명·영문명 완전일치 → search() 상위 1건
+   *  - 완전일치가 여럿이면 종목코드가 있는 한 곳. 그런 곳이 없거나 둘 이상이면 후보를 담은 오류
    */
   resolve(input: string): CorpRecord | undefined {
     const s = input.trim();
@@ -337,22 +338,30 @@ export class CorpCodeResolver {
     if (aliased) return aliased;
 
     // 법인코드가 기본 키이므로 두 이름이 모두 일치해도 한 법인은 한 번만 센다.
+    // 비상장 법인의 영문명은 보지 않는다. "POSCO" 가 POSCO홀딩스 대신 비상장 포스코로, "YG" 가 모르는 회사로 바뀐다.
     // 전체 건수를 세지 않고 표시할 코드보다 한 건 더 조회해 추가 후보가 있는지 확인한다.
     const exact = db
       .prepare(
         `SELECT corp_code, corp_name, corp_eng_name, stock_code, modify_date
          FROM corps
-         WHERE corp_name = ? COLLATE NOCASE OR corp_eng_name = ? COLLATE NOCASE
-         ORDER BY corp_code LIMIT ?`,
+         WHERE corp_name = ? COLLATE NOCASE OR (corp_eng_name = ? COLLATE NOCASE AND trim(stock_code) != '')
+         ORDER BY (stock_code IS NULL OR trim(stock_code) = '') ASC, modify_date DESC, corp_code LIMIT ?`,
       )
       .all(s, s, MAX_MATCH_CODES + 1) as CorpRecord[];
     if (exact.length > 1) {
-      // 상장사 부분일치가 많으면 후보 검색 상한 밖에 있는 동명 법인도 있다.
-      const codes = exact.slice(0, MAX_MATCH_CODES).map((row) => row.corp_code).join(", ");
-      const more = exact.length > MAX_MATCH_CODES
+      // 상장사 4,033곳 가운데 515곳은 이름이 같은 비상장 법인이 있다. 종목코드가 있는 곳이 하나면 그 회사다.
+      // 상장사끼리 같은 30쌍은 합병 전 법인이 섞여 있다("삼성물산" 000830 과 028260). 추측하지 않고 고르게 한다.
+      const listed = exact.filter((row) => row.stock_code?.trim());
+      if (listed.length === 1) return normalize(listed[0]);
+      const found = listed.length ? listed : exact;
+      const codes = found.slice(0, MAX_MATCH_CODES).map((row) => {
+        const about = [row.stock_code?.trim() && `종목코드 ${row.stock_code.trim()}`, row.modify_date?.trim() && `${row.modify_date.trim()} 변경`];
+        return row.corp_code + (about.some(Boolean) ? `(${about.filter(Boolean).join(", ")})` : "");
+      }).join(", ");
+      const more = found.length > MAX_MATCH_CODES
         ? `. 처음 ${MAX_MATCH_CODES}건만 표시했습니다. 후보가 더 있습니다.`
         : "";
-      throw new Error(`이름이 일치하는 법인이 여러 곳입니다. 8자리 법인코드(corp_code)를 지정하세요. 일치 코드 ${codes}${more}`);
+      throw new Error(`이름이 일치하는 법인이 여러 곳입니다. 8자리 법인코드(corp_code)${listed.length ? "나 종목코드" : ""}를 지정하세요. 일치 코드 ${codes}${more}`);
     }
     if (exact.length === 1) return normalize(exact[0]);
     return this.search(s, 1)[0];

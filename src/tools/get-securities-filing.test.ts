@@ -259,15 +259,17 @@ it("통신·상태 오류는 원격 본문과 행을 내보내지 않고 실패�
   await expect(run({ status: "000", corp_code: other.corp_code, list: row })).rejects.toThrow(/법인코드/);
 });
 
-it("2015년 첫날과 구분자를 허용하고 잘못된 날짜·역순·범위 밖 요청은 조회 전에 거부한다", async () => {
+it("2015년 전의 시작일과 구분자를 허용하고 잘못된 날짜·역순·범위 밖 요청은 조회 전에 거부한다", async () => {
   const ctx = context({ status: "013" });
   for (const dates of [
     { begin: "20230229" }, { end: "20240431" }, { end: "" }, { begin: "2024.02/29" },
-    { end: "20240228" }, { begin: "20141231" }, { end: "20141231" },
+    { end: "20240228" }, { begin: "20140101", end: "20141231" },
   ]) {
     await expect(getSecuritiesFilingTool.handler({ ...args, ...dates }, ctx)).rejects.toThrow(/시작일|종료일|2015/);
   }
   expect(ctx.client.getJson).not.toHaveBeenCalled();
   expect(await getSecuritiesFilingTool.handler({ ...args, begin: "2015.01.01", end: "2015/01/02" }, ctx))
     .toMatchObject({ period: { start: "20150101", end: "20150102" } });
+  expect(await getSecuritiesFilingTool.handler({ ...args, begin: "2010-01-01", end: "2015년 1월 2일" }, ctx))
+    .toMatchObject({ period: { start: "20100101", end: "20150102" } });
 });

@@ -81,6 +81,12 @@ export function calendarDay(input: unknown): string | null {
     ? parts[1] + parts[3] + parts[4] : null;
 }
 
+/** calendarDay 에 "2024년 1월 5일" 을 더한 것. 주요사항보고서의 결정일과 사용자가 적는 기간이 이렇게 온다. */
+export function writtenDay(input: unknown): string | null {
+  const m = typeof input === "string" ? /^(\d{4})\s*년\s*(\d{1,2})\s*월\s*(\d{1,2})\s*일$/.exec(input.trim()) : null;
+  return calendarDay(m ? m[1] + m[2].padStart(2, "0") + m[3].padStart(2, "0") : input);
+}
+
 /** OpenDART 상태 코드의 뜻. 서버가 보낸 문구 대신 이 글로 원인을 알린다. */
 const STATUS_TEXT: Record<string, string> = {
   "010": "등록되지 않은 인증키",

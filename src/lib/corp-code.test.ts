@@ -253,22 +253,26 @@ describe("streamCorpCodeXml & 방어 검증", () => {
   async function load(zip: Buffer): Promise<string | undefined> {
     return (await loadResolver(zip)).search("삼성전자")[0]?.corp_code;
   }
-  const record = (code: string, name: string, stock = " ", eng = "") =>
+  const record = (code: string, name: string, stock = " ", eng = "", modified = "") =>
     `<list><corp_code>${code}</corp_code><corp_name>${name}</corp_name>` +
-    `<stock_code>${stock}</stock_code><corp_eng_name>${eng}</corp_eng_name></list>\n`;
+    `<stock_code>${stock}</stock_code><corp_eng_name>${eng}</corp_eng_name>` +
+    `<modify_date>${modified}</modify_date></list>\n`;
   const dump = (body: string) =>
     Buffer.from(`<?xml version="1.0" encoding="UTF-8"?>\n<result>\n${body}</result>\n`, "utf8");
 
-  it("후보는 상장사부터 보여 주고 단일 조회는 회사명·영문명 완전일치를 우선한다", async () => {
+  it("후보는 상장사부터 보여 주고 단일 조회는 회사명과 상장사 영문명의 완전일치를 우선한다", async () => {
     const xml = dump(
       record("00000001", "가온전자", "123456", "Gaon Electronics") +
         record("00000002", "가온", "", "Gaon") +
-        record("00000003", "다온", "", "다온"),
+        record("00000003", "다온", "", "다온") +
+        record("00000004", "라온홀딩스", "234567", "RAON"),
     );
     const r = await loadResolver(makeSingleZip("CORPCODE.xml", xml));
     expect(r.search("가온", 1)[0]?.corp_name).toBe("가온전자");
     expect(r.resolve(" 가온 ")?.corp_code).toBe("00000002");
-    expect(r.resolve("gaon")?.corp_code).toBe("00000002");
+    expect(r.resolve("raon")?.corp_code).toBe("00000004");
+    // 비상장 "가온" 의 영문명과 같아도 상장사를 먼저 고른다(실제 자료의 POSCO, YG)
+    expect(r.resolve("gaon")?.corp_code).toBe("00000001");
     expect(r.resolve("다온")?.corp_code).toBe("00000003");
     expect(r.resolve("가온전")?.corp_code).toBe("00000001");
     expect(r.resolve("%")).toBeUndefined();
@@ -276,15 +280,31 @@ describe("streamCorpCodeXml & 방어 검증", () => {
   });
 
   it("회사명과 영문명이 대소문자만 다른 두 법인도 모두 후보로 알린다", async () => {
-    const xml = dump(record("00000001", "GAON") + record("00000002", "가온", "", "Gaon"));
+    const xml = dump(record("00000001", "GAON", "123456") + record("00000002", "가온", "234567", "Gaon"));
     const r = await loadResolver(makeSingleZip("CORPCODE.xml", xml));
-    expect(() => r.resolve("gAoN")).toThrow(/00000001, 00000002$/);
+    expect(() => r.resolve("gAoN")).toThrow(/00000001\(종목코드 123456\), 00000002\(종목코드 234567\)$/);
+  });
+
+  it("이름이 같은 법인 가운데 종목코드가 있는 곳이 하나면 그 회사로 조회한다", async () => {
+    const same = Array.from({ length: 60 }, (_, i) => record(String(10000000 + i), "가온", "", "", "20260101")).join("");
+    const r = await loadResolver(makeSingleZip("CORPCODE.xml", dump(same + record("90000000", "가온", "123456", "", "20170630"))));
+    expect(r.resolve("가온")?.corp_code).toBe("90000000");
+  });
+
+  it("상장사끼리 이름이 같으면 고르지 않고 종목코드와 변경일을 최근 순으로 알린다", async () => {
+    // 삼성물산의 실제 두 법인: 2015년 합병 전 법인의 종목코드가 더 낮아 0.10.8 까지 옛 법인으로 조회했다.
+    const xml = dump(record("00126229", "삼성물산", "000830", "", "20170630") + record("00149655", "삼성물산", "028260", "", "20260323") +
+      record("00000009", "삼성물산"));
+    const r = await loadResolver(makeSingleZip("CORPCODE.xml", xml));
+    expect(() => r.resolve("삼성물산"))
+      .toThrow(/00149655\(종목코드 028260, 20260323 변경\), 00126229\(종목코드 000830, 20170630 변경\)$/);
+    expect(r.resolve("028260")?.corp_code).toBe("00149655");
   });
 
   it("서로 다른 법인의 이름이 일치하면 코드를 요청하고 코드와 알려진 별칭은 우선한다", async () => {
     const xml = dump(
       record("00000001", "가온", "123456") +
-        record("00000002", "네이버", "", "가온") +
+        record("00000002", "네이버", "234567", "가온") +
         record("00000003", "123456", "", "00000002") +
         record("00266961", "NAVER"),
     );

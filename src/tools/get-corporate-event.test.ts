@@ -1,4 +1,4 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import type { ToolCtx } from "./_helpers.js";
 import { getCorporateEventTool, pickEventDate } from "./get-corporate-event.js";
 
@@ -46,7 +46,7 @@ function context(getJson: (path: string, params: Record<string, unknown>) => unk
   return { resolver: { resolve: () => ({ corp_code }) }, client: { getJson } } as unknown as ToolCtx;
 }
 
-it("달력 오류와 역순 기간은 호출 전에 거부하고 생략한 경계는 채우지 않는다", async () => {
+it("달력 오류와 역순 기간은 호출 전에 거부하고 생략한 시작일은 2015년으로 채운다", async () => {
   const queries: Record<string, unknown>[] = [];
   const ctx = context((_, params) => {
     queries.push(params);
@@ -57,10 +57,26 @@ it("달력 오류와 역순 기간은 호출 전에 거부하고 생략한 경�
   }
   expect(queries).toHaveLength(0);
   const result = await getCorporateEventTool.handler({ ...single, end: "2024.02.29" }, ctx);
-  expect(queries).toEqual([{ corp_code, bgn_de: undefined, end_de: "20240229" }]);
-  expect(result).toMatchObject({ mode: "single", period: { start: null, end: "20240229" },
+  expect(queries).toEqual([{ corp_code, bgn_de: "20150101", end_de: "20240229" }]);
+  expect(result).toMatchObject({ mode: "single", period: { start: "20150101", end: "20240229" },
     complete: true, coverage: "no_data", unverified_types: [], failed_types: [], items: [] });
   expect(JSON.stringify(result)).not.toContain("모의비밀");
+});
+
+it("기간을 모두 생략하면 2015년부터 오늘(한국 시각)까지 조회한다", async () => {
+  // DART 는 둘 중 하나만 빠져도 오류(100)로 답한다. 0.10.8 까지 이 호출은 늘 0건이었다.
+  vi.useFakeTimers({ now: new Date("2026-12-26T16:00:00Z") });
+  try {
+    const queries: Record<string, unknown>[] = [];
+    const ctx = context((_, params) => (queries.push(params), { status: "013" }));
+    await getCorporateEventTool.handler(single, ctx);
+    await getCorporateEventTool.handler({ ...single, start: "2024년 1월 5일" }, ctx);
+    expect(queries).toEqual([
+      { corp_code, bgn_de: "20150101", end_de: "20261227" }, { corp_code, bgn_de: "20240105", end_de: "20261227" },
+    ]);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it("단일 조회에서 잘못된 결정일은 접수일과 구분하고 손상 행과 타사는 제외한다", async () => {
