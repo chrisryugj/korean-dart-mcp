@@ -109,6 +109,11 @@ export const insiderSignalTool = defineTool({
       })
       .map(({ it, ymd }) => ({ ...it, rcept_dt: ymd as string }));
 
+    // elestock 은 기간을 받지 않고 최근 약 2년치만 준다. 그보다 앞선 기간이 빈 것은 "보고 없음" 이 아니다.
+    const dataFrom = all.map((it) => normalizeRcept(it.rcept_dt)).filter((d) => d !== null).sort()[0] ?? null;
+    const uncovered = dataFrom !== null && (startYmd ?? "") < dataFrom;
+    const missing = uncovered && filtered.length === 0;
+
     // 집계
     let buyCount = 0; // 매수(증가) 건수
     let sellCount = 0; // 매도(감소) 건수
@@ -182,13 +187,16 @@ export const insiderSignalTool = defineTool({
       })
       .sort((a, b) => b.quarter.localeCompare(a.quarter));
 
+    // 한쪽으로 가장 크게 기운 분기. 인원 차가 같으면 최근 분기.
     const strongestCluster =
-      clusters.find((c) => c.cluster === "buy_cluster") ??
-      clusters.find((c) => c.cluster === "sell_cluster") ??
-      null;
+      clusters
+        .filter((c) => c.cluster !== "mixed_or_thin")
+        .sort((a, b) => Math.abs(b.buyers - b.sellers) - Math.abs(a.buyers - a.sellers))[0] ?? null;
 
-    const signal: "strong_buy_cluster" | "strong_sell_cluster" | "neutral_or_mixed" =
-      buyers.size >= args.cluster_threshold && buyers.size > sellers.size * 2
+    const signal: "strong_buy_cluster" | "strong_sell_cluster" | "neutral_or_mixed" | "no_data" =
+      missing
+        ? "no_data"
+        : buyers.size >= args.cluster_threshold && buyers.size > sellers.size * 2
         ? "strong_buy_cluster"
         : sellers.size >= args.cluster_threshold && sellers.size > buyers.size * 2
           ? "strong_sell_cluster"
@@ -206,11 +214,13 @@ export const insiderSignalTool = defineTool({
       strongestCluster,
       startYmd,
       endYmd,
+      dataFrom: startYmd && uncovered ? dataFrom : null,
     });
 
     return {
       resolved: record,
       period: { start: startYmd, end: endYmd },
+      data_from: dataFrom,
       cluster_threshold: args.cluster_threshold,
       summary_text,
       summary: {
@@ -224,7 +234,7 @@ export const insiderSignalTool = defineTool({
         strongest_quarter: strongestCluster?.quarter ?? null,
       },
       quarterly_clusters: clusters,
-      note: "DART 는 변동사유(장내매수/증여/유상증자 등)를 구분하지 않음. 순수 자발적 매수/매도 해석 시 raw items 의 report_tp·chg_rsn 참조 권장.",
+      note: "DART 는 변동사유(장내매수/증여/유상증자 등)를 구분하지 않음. 신규 선임 때의 보유분, 상여 주식도 증가로 잡힘. 사유는 download_document 원문에서 확인.",
     };
   },
 });
@@ -241,11 +251,14 @@ function buildInsiderSummary(p: {
   strongestCluster: { quarter: string; buyers: number; sellers: number; net_change: number } | null;
   startYmd: string | null;
   endYmd: string | null;
+  dataFrom: string | null; // 조회 기간이 DART 가 주는 자료보다 앞설 때만
 }): string {
   const periodStr =
     p.startYmd || p.endYmd
       ? `${p.startYmd ?? "처음"}~${p.endYmd ?? "현재"}`
       : "전체 보고 기간";
+  const coverage = p.dataFrom ? ` DART 는 ${p.dataFrom} 이후 보고만 제공하므로 그 전은 알 수 없음.` : "";
+  if (p.reports === 0 && coverage) return `${p.corpName}: ${periodStr} 자료 없음.${coverage}`;
   if (p.reports === 0) return `${p.corpName}: ${periodStr} 임원·주요주주 변동 보고 없음.`;
 
   const netStr =
@@ -266,5 +279,5 @@ function buildInsiderSummary(p: {
     ? ` 최강 클러스터: ${p.strongestCluster.quarter} (매수 ${p.strongestCluster.buyers}명/매도 ${p.strongestCluster.sellers}명).`
     : "";
 
-  return `${p.corpName} ${periodStr}: ${p.reports}건 보고 (매수 ${p.buyCount} / 매도 ${p.sellCount}). 고유 매수자 ${p.buyers}명 / 매도자 ${p.sellers}명, ${netStr}. ${signalStr}.${clusterStr}`;
+  return `${p.corpName} ${periodStr}: ${p.reports}건 보고 (매수 ${p.buyCount} / 매도 ${p.sellCount}). 고유 매수자 ${p.buyers}명 / 매도자 ${p.sellers}명, ${netStr}. ${signalStr}.${clusterStr}${coverage}`;
 }
