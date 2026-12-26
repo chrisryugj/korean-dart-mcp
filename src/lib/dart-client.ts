@@ -11,7 +11,7 @@ const DART_BASE_URL = "https://opendart.fss.or.kr/api";
 
 export interface DartClientOptions {
   apiKey: string;
-  /** 요청 타임아웃 (ms), 기본 30s */
+  /** 요청 타임아웃 (ms), 기본 30s. ZIP 은 느린 회선을 감안해 네 배까지 기다린다. */
   timeout?: number;
 }
 
@@ -46,7 +46,7 @@ export class DartClient {
     const buf = await this.fetch(url, async (res) => {
       if (!res.ok) throw new Error(`DART ${path} → HTTP ${res.status}`);
       return Buffer.from(await res.arrayBuffer());
-    });
+    }, this.timeout * 4);
     // PK\x03\x04 (zip local file header) 또는 PK\x05\x06 (empty zip) 으로 시작해야 정상
     if (buf.length >= 2 && buf[0] === 0x50 && buf[1] === 0x4b) return buf;
     // JSON 에러 응답 감지
@@ -77,14 +77,18 @@ export class DartClient {
     return u.toString();
   }
 
-  /** 본문을 다 읽을 때까지 timeout 을 유지한다. 헤더만 오고 본문이 멈추면 도구 호출이 끝나지 않는다. */
-  private async fetch<T>(url: string, read: (res: Response) => Promise<T>): Promise<T> {
+  /** 본문을 다 읽을 때까지 timeout 을 유지한다. 헤더에서 풀면 본문이 멈췄을 때 Node 기본값(약 5분)을 기다린다. */
+  private async fetch<T>(
+    url: string,
+    read: (res: Response) => Promise<T>,
+    timeout = this.timeout,
+  ): Promise<T> {
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), this.timeout);
+    const timer = setTimeout(() => ctrl.abort(), timeout);
     try {
       return await read(await fetch(url, { signal: ctrl.signal }));
     } catch (err) {
-      if (ctrl.signal.aborted) throw new Error(`DART 응답 시간 초과 (${this.timeout / 1000}초)`);
+      if (ctrl.signal.aborted) throw new Error(`DART 응답 시간 초과 (${timeout / 1000}초)`);
       throw err;
     } finally {
       clearTimeout(timer);

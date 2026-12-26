@@ -32,6 +32,14 @@ it("헤더만 오고 본문이 멈춘 응답도 timeout 에 끝난다", async ()
   await expect(client.getZip("document.xml")).rejects.toThrow("시간 초과");
 }, 2000);
 
+it("ZIP 은 JSON 제한보다 오래 걸려도 받는다", async () => {
+  const client = await serve((res) => {
+    res.write("PK\u0003\u0004");
+    setTimeout(() => res.end("rest"), 400);
+  });
+  expect((await client.getZip("document.xml")).toString()).toContain("rest");
+}, 2000);
+
 it("제시간에 끝난 응답은 그대로 돌려준다", async () => {
   const client = await serve((res) => res.end('{"status":"000"}'));
   expect(await client.getJson("list.json")).toEqual({ status: "000" });
