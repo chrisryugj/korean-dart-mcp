@@ -62,7 +62,7 @@ export const getXbrlTool = defineTool({
     "재무제표 XBRL 조회 — format 선택: " +
     "raw=원본 ZIP 파일시스템 해제, " +
     "markdown=whitelist 50태그 3년 3열 (~8KB), " +
-    "markdown_full=taxonomy 전체 계정 + 계산 검증 (업종별 자동 대응, ~30-60KB).",
+    "markdown_full=taxonomy 전체 계정 + 계산 검증 (업종별 자동 대응, ~30-60KB). 합계 검증 건수와 제외 사유를 구분합니다. 정밀한 원문 금액은 exact_values를 우선 사용합니다.",
   input: Input,
   handler: async (ctx, args) => {
     const reprt_code = REPORT_CODE[args.report];
@@ -88,6 +88,8 @@ export const getXbrlTool = defineTool({
         statements: st.statements,
         validations: st.validations,
         validation_count: st.validation_count,
+        validation_skipped: st.validation_skipped,
+        ...(data.parseWarnings?.length ? { parse_warnings: data.parseWarnings } : {}),
         markdown: md,
         meta: {
           total_facts: data.facts.length,

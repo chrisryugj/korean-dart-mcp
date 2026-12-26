@@ -9,7 +9,7 @@
  *   - 재무제표 본체 facts: segment 가 ConsolidatedMember/SeparateMember "만" 있는
  *     단순 context (추가 axis 를 가진 주석 facts 는 제외).
  *   - 기간: context id prefix 로 판별 (CFY=current, PFY=prior, BPFY=before-prior).
- *   - 단위: 원화(KRW) 그대로. decimals 는 표시 지침이라 별도 스케일 변환 없음.
+ *   - 단위: 원문 단위를 보존하며 decimals 로 금액을 확대하거나 축소하지 않는다.
  *
  * DART role 코드:
  *   D210=BS, D310=IS, D410=CI, D520=CF, D610=SE(자본변동).
@@ -114,12 +114,16 @@ export interface XbrlFact {
   tag: string;
   contextRef: string;
   unitRef?: string;
+  /** 단위 정의에서 읽은 표준 측정 단위. null은 정의를 해석할 수 없는 경우다. */
+  unit?: string | null;
   decimals?: string;
   value: string;
 }
 
 export interface XbrlContext {
   id: string;
+  /** 해당 문서의 기준 법인과 식별 체계까지 일치하는지 나타낸다. */
+  matchesEntity?: boolean;
   consolidated: boolean | null;
   dimensionCount: number;
   periodType: "instant" | "duration";
@@ -162,7 +166,14 @@ export interface CalcRelation {
   parent: string;
   child: string;
   weight: number;
+  /** 계산 관계의 십진 가중치를 반올림하기 전 원문. */
+  weight_text?: string;
   order: number;
+  order_text?: string;
+  priority?: number;
+  use?: "optional" | "prohibited";
+  /** 동등성에 영향을 주는 추가 속성. 접두사 대신 네임스페이스와 지역 이름을 사용한다. */
+  attributes?: Record<string, string>;
 }
 
 export interface RoleCalculation {
@@ -182,9 +193,14 @@ export interface StatementRow {
   current: number | null;
   prior: number | null;
   priorPrior: number | null;
+  units?: Partial<Record<PeriodBucket, string>>;
+  /** 숫자 필드를 유지하고 정밀도 손실이 가능한 큰 정수와 소수는 십진 문자열로도 제공한다. */
+  exact_values?: Partial<Record<PeriodBucket, string>>;
 }
 
 export interface StatementTable {
+  /** 중간보고서는 전기말 재무상태표와 전년 동기 손익계산서의 종료일이 다를 수 있다. */
+  periods?: Statements["periods"];
   rows: StatementRow[];
 }
 
@@ -194,8 +210,13 @@ export interface CalcViolation {
   expected: number;
   actual: number;
   diff: number;
-  ratio: number;
+  /** 기재액이 0이거나 백분율이 숫자 범위를 벗어나면 비율은 null이다. */
+  ratio: number | null;
+  unit?: string;
+  exact_values?: { actual: string; expected: string; diff: string };
   period: "current" | "prior" | "priorPrior";
+  /** 상위 periods와 날짜가 다를 수 있어 실제 합계의 기준일 또는 기간을 함께 둔다. */
+  dates?: { start?: string; end?: string };
 }
 
 export interface Statements {
@@ -214,6 +235,8 @@ export interface Statements {
   validations?: CalcViolation[];
   /** 하위 항목이 모두 있어 실제로 대조한 합계 수. 0 이면 validations 가 비어도 "일치" 가 아니다. */
   validation_count?: number;
+  /** 같은 합계와 기간에 여러 문제가 있으면 첫 번째 제외 사유만 집계한다. */
+  validation_skipped?: Partial<Record<SkipReason, number>>;
 }
 
 // ── ZIP extraction ─────────────────────────────────────
@@ -223,11 +246,21 @@ export async function extractXbrlFilesFromZip(zipBuf: Buffer): Promise<Map<strin
     filter: (name) => /\.(xbrl|xml|xsd)$/i.test(name),
   });
   const out = new Map<string, string>();
-  for (const e of entries) out.set(e.name, e.data.toString("utf8"));
+  for (const e of entries) {
+    if (out.has(e.name)) throw new Error("XBRL ZIP에 같은 경로의 파일이 여러 개 있습니다.");
+    out.set(e.name, e.data.toString("utf8"));
+  }
   return out;
 }
 
 // ── Instance parsing ───────────────────────────────────
+
+const INSTANCE_NS = "http://www.xbrl.org/2003/instance";
+const LINKBASE_NS = "http://www.xbrl.org/2003/linkbase";
+const XLINK_NS = "http://www.w3.org/1999/xlink";
+
+const isInstanceNode = (node: any, name: string) =>
+  node.namespaceURI === INSTANCE_NS && node.localName === name;
 
 const CONTEXT_ID_PREFIX_RE = /^(BPFY|PFY|CFY)\d+([ed])FY(?:_(.+))?$/;
 
@@ -266,6 +299,36 @@ function classifyConsolidation(axisTail: string | null): {
   return { consolidated: null, dimensionCount };
 }
 
+/** 서로 다른 단위 ID가 동일한 측정 단위를 가리킬 수 있다. 통화와 주당 단위를 구분한다. */
+function parseUnit(unit: any): string | null {
+  const children = (node: any) => Array.from<any>(node.childNodes).filter((n) => n.nodeType === 1);
+  const product = (nodes: any[]): string | null => {
+    if (!nodes.length) return null;
+    const parts: string[] = [];
+    for (const node of nodes) {
+      if (!isInstanceNode(node, "measure")) return null;
+      const name = (node.textContent ?? "").trim();
+      const match = /^(?:([^:\s]+):)?([A-Z]{3}|shares|pure)$/.exec(name);
+      if (!match) return null;
+      const ns = node.lookupNamespaceURI(match[1] ?? null);
+      const currency = /^[A-Z]{3}$/.test(match[2]);
+      if (ns !== (currency ? "http://www.xbrl.org/2003/iso4217" : "http://www.xbrl.org/2003/instance")) {
+        return null;
+      }
+      parts.push(match[2]);
+    }
+    return parts.sort().join("·");
+  };
+  const parts = children(unit);
+  if (parts.length !== 1 || !isInstanceNode(parts[0], "divide")) return product(parts);
+  const sides = children(parts[0]);
+  if (sides.length !== 2 || !isInstanceNode(sides[0], "unitNumerator")
+      || !isInstanceNode(sides[1], "unitDenominator")) return null;
+  const numerator = product(children(sides[0]));
+  const denominator = product(children(sides[1]));
+  return numerator && denominator ? numerator + "/" + denominator : null;
+}
+
 export function parseInstance(xml: string): {
   facts: XbrlFact[];
   contexts: Map<string, XbrlContext>;
@@ -279,25 +342,29 @@ export function parseInstance(xml: string): {
 
   const contexts = new Map<string, XbrlContext>();
   let entityId: string | null = null;
+  let entityScheme: string | null = null;
+  const identifiers = new Map<string, { value: string; scheme: string } | null>();
 
   // context 추출
-  const ctxEls = doc.getElementsByTagName("xbrli:context");
+  const ctxEls = doc.getElementsByTagNameNS(INSTANCE_NS, "context");
   for (let i = 0; i < ctxEls.length; i++) {
     const el = ctxEls[i] as any;
     const id = el.getAttribute("id");
     if (!id) continue;
 
-    if (!entityId) {
-      const idf = el.getElementsByTagName("xbrli:identifier")[0] as any;
-      if (idf) entityId = (idf.textContent ?? "").trim();
-    }
+    const ids = el.getElementsByTagNameNS(INSTANCE_NS, "identifier");
+    const identifier = ids.length === 1 ? ids[0] : null;
+    const value = identifier?.textContent?.trim();
+    const scheme = identifier?.getAttribute("scheme")?.trim();
+    // 같은 context ID가 여러 번 선언되면 어느 법인의 값인지 확정할 수 없다.
+    identifiers.set(id, value && scheme && !identifiers.has(id) ? { value, scheme } : null);
 
-    const periodEl = el.getElementsByTagName("xbrli:period")[0] as any;
+    const periodEl = el.getElementsByTagNameNS(INSTANCE_NS, "period")[0] as any;
     if (!periodEl) continue;
 
-    const instantEl = periodEl.getElementsByTagName("xbrli:instant")[0] as any;
-    const startEl = periodEl.getElementsByTagName("xbrli:startDate")[0] as any;
-    const endEl = periodEl.getElementsByTagName("xbrli:endDate")[0] as any;
+    const instantEl = periodEl.getElementsByTagNameNS(INSTANCE_NS, "instant")[0] as any;
+    const startEl = periodEl.getElementsByTagNameNS(INSTANCE_NS, "startDate")[0] as any;
+    const endEl = periodEl.getElementsByTagNameNS(INSTANCE_NS, "endDate")[0] as any;
 
     const periodType = instantEl ? "instant" : "duration";
     const classified = classifyContextId(id);
@@ -316,6 +383,28 @@ export function parseInstance(xml: string): {
     });
   }
 
+  const units = new Map<string, string | null>();
+  const unitEls = doc.getElementsByTagNameNS(INSTANCE_NS, "unit");
+  for (let i = 0; i < unitEls.length; i++) {
+    const el = unitEls[i];
+    const id = el.getAttribute("id");
+    if (id) units.set(id, units.has(id) ? null : parseUnit(el));
+  }
+
+  // 첫 유효 식별자를 기준으로 정한다. 순서가 앞선 식별자 누락 행도 함께 거른다.
+  for (const [id, ctx] of contexts) {
+    const identifier = identifiers.get(id);
+    if (!identifier) {
+      ctx.matchesEntity = false;
+      continue;
+    }
+    if (!entityId) {
+      entityId = identifier.value;
+      entityScheme = identifier.scheme;
+    }
+    ctx.matchesEntity = entityId === identifier.value && entityScheme === identifier.scheme;
+  }
+
   // fact 추출 — xbrli:xbrl 루트 직접 자식 중 context/unit 이 아닌 것들
   const facts: XbrlFact[] = [];
   const root = doc.documentElement as any;
@@ -326,22 +415,18 @@ export function parseInstance(xml: string): {
       if (!node || node.nodeType !== 1) continue; // ELEMENT_NODE
       const el = node as any;
       const name: string = el.nodeName ?? el.tagName ?? "";
-      if (
-        !name ||
-        name.startsWith("xbrli:") ||
-        name.startsWith("link:") ||
-        name === "xbrli:unit" ||
-        name === "xbrli:context"
-      ) {
+      if (!name || el.namespaceURI === INSTANCE_NS || el.namespaceURI === LINKBASE_NS) {
         continue;
       }
       const contextRef = el.getAttribute("contextRef");
       if (!contextRef) continue;
       const value = (el.textContent ?? "").trim();
+      const unitRef = el.getAttribute("unitRef")?.trim() || undefined;
       facts.push({
         tag: name,
         contextRef,
-        unitRef: el.getAttribute("unitRef") ?? undefined,
+        unitRef,
+        unit: unitRef ? units.get(unitRef) ?? null : null,
         decimals: el.getAttribute("decimals") ?? undefined,
         value,
       });
@@ -361,12 +446,12 @@ export function parseLabels(xml: string): Map<string, string> {
     onError: (_level: string, msg: string) => errors.push(msg),
   }).parseFromString(xml, "text/xml");
   const labels = new Map<string, string>();
-  const labelEls = doc.getElementsByTagName("link:label");
+  const labelEls = doc.getElementsByTagNameNS(LINKBASE_NS, "label");
   for (let i = 0; i < labelEls.length; i++) {
     const el = labelEls[i] as any;
-    const role = el.getAttribute("xlink:role");
+    const role = el.getAttributeNS(XLINK_NS, "role");
     if (role && role !== "http://www.xbrl.org/2003/role/label") continue;
-    const id = el.getAttribute("id") ?? el.getAttribute("xlink:label");
+    const id = el.getAttribute("id") ?? el.getAttributeNS(XLINK_NS, "label");
     if (!id) continue;
     const m = LABEL_ID_RE.exec(id);
     if (!m) continue;
@@ -408,11 +493,11 @@ export function classifyRole(roleUri: string): RoleInfo {
 /** link:loc 엘리먼트들에서 xlink:label → tag 매핑. href="...#ifrs-full_Assets" → "ifrs-full:Assets". */
 function parseLocsFromLink(linkEl: any): Map<string, string> {
   const out = new Map<string, string>();
-  const locs = linkEl.getElementsByTagName("link:loc");
+  const locs = linkEl.getElementsByTagNameNS(LINKBASE_NS, "loc");
   for (let i = 0; i < locs.length; i++) {
     const loc = locs[i] as any;
-    const label = loc.getAttribute("xlink:label");
-    const href = loc.getAttribute("xlink:href") ?? "";
+    const label = loc.getAttributeNS(XLINK_NS, "label");
+    const href = loc.getAttributeNS(XLINK_NS, "href") ?? "";
     if (!label) continue;
     const hashIdx = href.lastIndexOf("#");
     if (hashIdx < 0) continue;
@@ -425,31 +510,33 @@ function parseLocsFromLink(linkEl: any): Map<string, string> {
   return out;
 }
 
+const MAX_PRESENTATION_DEPTH = 100; // 비정상 분류 체계에 따른 재귀 제한
+
 export function parsePresentationLinkbase(xml: string): RolePresentation[] {
   const errors: string[] = [];
   const doc = new DOMParser({
     onError: (_l: string, m: string) => errors.push(m),
   }).parseFromString(xml, "text/xml");
   const out: RolePresentation[] = [];
-  const links = doc.getElementsByTagName("link:presentationLink");
+  const links = doc.getElementsByTagNameNS(LINKBASE_NS, "presentationLink");
   for (let i = 0; i < links.length; i++) {
     const link = links[i] as any;
-    const role = link.getAttribute("xlink:role");
+    const role = link.getAttributeNS(XLINK_NS, "role");
     if (!role) continue;
     const info = classifyRole(role);
     if (!info.statementType || !info.fs_div) continue;
 
     const locs = parseLocsFromLink(link);
-    const arcs = link.getElementsByTagName("link:presentationArc");
+    const arcs = link.getElementsByTagNameNS(LINKBASE_NS, "presentationArc");
 
     const children = new Map<string, { label: string; order: number }[]>();
     const isChild = new Set<string>();
     for (let j = 0; j < arcs.length; j++) {
       const arc = arcs[j] as any;
-      const arcrole = arc.getAttribute("xlink:arcrole") ?? "";
+      const arcrole = arc.getAttributeNS(XLINK_NS, "arcrole") ?? "";
       if (!/parent-child$/.test(arcrole)) continue;
-      const from = arc.getAttribute("xlink:from");
-      const to = arc.getAttribute("xlink:to");
+      const from = arc.getAttributeNS(XLINK_NS, "from");
+      const to = arc.getAttributeNS(XLINK_NS, "to");
       const order = parseFloat(arc.getAttribute("order") ?? "1");
       if (!from || !to) continue;
       let list = children.get(from);
@@ -463,9 +550,8 @@ export function parsePresentationLinkbase(xml: string): RolePresentation[] {
 
     const nodes: PresentationNode[] = [];
     const visited = new Set<string>();
-    const MAX_DEPTH = 100; // 비정상 taxonomy 재귀 방어 (정상 트리는 ≤10)
     const visit = (label: string, parentTag: string | null, depth: number, order: number) => {
-      if (visited.has(label) || depth > MAX_DEPTH) return;
+      if (visited.has(label) || depth > MAX_PRESENTATION_DEPTH) return;
       visited.add(label);
       const tag = locs.get(label);
       if (tag) nodes.push({ tag, depth, order, parent: parentTag });
@@ -487,29 +573,43 @@ export function parseCalculationLinkbase(xml: string): RoleCalculation[] {
     onError: (_l: string, m: string) => errors.push(m),
   }).parseFromString(xml, "text/xml");
   const out: RoleCalculation[] = [];
-  const links = doc.getElementsByTagName("link:calculationLink");
+  const links = doc.getElementsByTagNameNS(LINKBASE_NS, "calculationLink");
   for (let i = 0; i < links.length; i++) {
     const link = links[i] as any;
-    const role = link.getAttribute("xlink:role");
+    const role = link.getAttributeNS(XLINK_NS, "role");
     if (!role) continue;
     const info = classifyRole(role);
     if (!info.statementType || !info.fs_div) continue;
 
     const locs = parseLocsFromLink(link);
-    const arcs = link.getElementsByTagName("link:calculationArc");
+    const arcs = link.getElementsByTagNameNS(LINKBASE_NS, "calculationArc");
     const relations: CalcRelation[] = [];
     for (let j = 0; j < arcs.length; j++) {
       const arc = arcs[j] as any;
-      const arcrole = arc.getAttribute("xlink:arcrole") ?? "";
+      const arcrole = arc.getAttributeNS(XLINK_NS, "arcrole") ?? "";
       if (!/summation-item$/.test(arcrole)) continue;
-      const from = arc.getAttribute("xlink:from");
-      const to = arc.getAttribute("xlink:to");
-      const weight = parseFloat(arc.getAttribute("weight") ?? "1");
-      const order = parseFloat(arc.getAttribute("order") ?? "1");
+      const from = arc.getAttributeNS(XLINK_NS, "from");
+      const to = arc.getAttributeNS(XLINK_NS, "to");
+      const weight_text = (arc.getAttribute("weight") ?? "").trim();
+      const weight = Number(weight_text);
+      const order_text = arc.hasAttribute("order") ? arc.getAttribute("order").trim() : "1";
+      const order = Number(order_text);
+      const rank = arc.hasAttribute("priority") ? arc.getAttribute("priority").trim() : "0";
+      const priority = /^[+-]?\d+$/.test(rank) ? Number(rank) : NaN;
+      const use = arc.hasAttribute("use") ? arc.getAttribute("use").trim() : "optional";
+      const attributes: Record<string, string> = {};
+      for (let k = 0; k < arc.attributes.length; k++) {
+        const attr = arc.attributes[k];
+        const ns = attr.namespaceURI ?? "";
+        if (ns === XLINK_NS || ns === "http://www.w3.org/2000/xmlns/") continue;
+        if (!ns && ["use", "priority", "order", "weight"].includes(attr.name)) continue;
+        attributes[JSON.stringify([ns, attr.localName ?? attr.name])] = attr.value;
+      }
       const parent = locs.get(from);
       const child = locs.get(to);
-      if (!parent || !child) continue;
-      relations.push({ parent, child, weight, order });
+      if (!parent) continue;
+      // 관계를 버리면 남은 자식만으로 합계가 완전하다고 오판한다.
+      relations.push({ parent, child: child ?? "", weight, weight_text, order, order_text, priority, use, attributes });
     }
     if (relations.length > 0) out.push({ info, relations });
   }
@@ -524,37 +624,36 @@ export async function parseXbrlZip(
 ): Promise<XbrlData> {
   const files = await extractXbrlFilesFromZip(zipBuf);
 
-  let instanceXml: string | null = null;
-  let labelXml: string | null = null;
-  let preXml: string | null = null;
-  let calXml: string | null = null;
+  // 인스턴스가 여럿이면 어느 법인의 계정과 계산 관계를 조합할지 결정할 수 없다.
+  const instances = [...files].filter(([name]) => /\.xbrl$/i.test(name));
+  if (instances.length !== 1) {
+    throw new Error('XBRL 인스턴스가 ' + instances.length + '개입니다. 하나만 있는 ZIP이 필요합니다.');
+  }
+  const { facts, contexts, entityId, errors } = parseInstance(instances[0][1]);
+  const labels = new Map<string, string>();
+  const taxonomy: XbrlTaxonomy | undefined = opts.loadTaxonomy
+    ? { presentations: [], calculations: [] } : undefined;
   for (const [name, content] of files) {
-    if (name.endsWith(".xbrl")) instanceXml = content;
-    else if (/_lab-ko\.xml$/i.test(name)) labelXml = content;
-    else if (opts.loadTaxonomy && /_pre\.xml$/i.test(name)) preXml = content;
-    else if (opts.loadTaxonomy && /_cal\.xml$/i.test(name)) calXml = content;
-  }
-  if (!instanceXml) throw new Error("XBRL instance document (.xbrl) not found in ZIP");
-
-  const { facts, contexts, entityId, errors } = parseInstance(instanceXml);
-  const labels = labelXml ? parseLabels(labelXml) : new Map<string, string>();
-
-  let taxonomy: XbrlTaxonomy | undefined;
-  if (opts.loadTaxonomy) {
-    taxonomy = {
-      presentations: preXml ? parsePresentationLinkbase(preXml) : [],
-      calculations: calXml ? parseCalculationLinkbase(calXml) : [],
-    };
+    if (/_lab-ko\.xml$/i.test(name)) {
+      for (const [tag, label] of parseLabels(content)) {
+        if (!labels.has(tag)) labels.set(tag, label);
+      }
+    } else if (taxonomy && /_pre\.xml$/i.test(name)) {
+      for (const role of parsePresentationLinkbase(content)) taxonomy.presentations.push(role);
+    } else if (taxonomy && /_cal\.xml$/i.test(name)) {
+      // 여러 파일에 흩어진 같은 역할의 합산 관계와 금지 관계를 모두 모은 뒤 판정한다.
+      for (const role of parseCalculationLinkbase(content)) taxonomy.calculations.push(role);
+    }
   }
 
-  // instance 파싱에서 DOM 에러가 많은데 facts 가 비어있으면 parseWarnings 노출
-  // (빈 결과 = 실제 데이터 없음 vs 파싱 실패 구분용)
-  const parseWarnings =
-    errors.length > 0 && facts.length === 0
-      ? [`XBRL instance 파싱 중 ${errors.length}건 에러 발생, fact 0건 추출됨. 샘플: ${errors.slice(0, 3).join(" | ")}`]
-      : undefined;
-
-  return { facts, contexts, labels, entityId, taxonomy, parseWarnings };
+  const warnings: string[] = [];
+  if (errors.length) warnings.push('XBRL 구문 오류 ' + errors.length + '건이 있어 해석한 항목을 확인해야 합니다.');
+  if (!facts.length) warnings.push("XBRL 인스턴스에서 공시 항목을 읽지 못했습니다.");
+  const excluded = [...contexts.values()].filter((ctx) => ctx.matchesEntity === false).length;
+  if (excluded) warnings.push('식별자가 없거나 중복되거나 기준 법인과 다른 맥락 ' + excluded + '건을 제외했습니다.');
+  const missing = facts.filter((fact) => !contexts.has(fact.contextRef)).length;
+  if (missing) warnings.push('기간·법인 정보를 찾지 못한 항목 ' + missing + '건을 제외했습니다.');
+  return { facts, contexts, labels, entityId, taxonomy, parseWarnings: warnings.length ? warnings : undefined };
 }
 
 // ── Statement building ─────────────────────────────────
@@ -567,84 +666,187 @@ function resolveLabel(tag: string, labels: Map<string, string>): string {
   return tag;
 }
 
-/** 재무제표 본체 fact 만 골라 bucket 별로 인덱싱. */
-function indexCoreFacts(
-  data: XbrlData,
-  fs_div: "consolidated" | "separate",
-): Map<string, { current: number | null; prior: number | null; priorPrior: number | null }> {
-  const want = fs_div === "consolidated";
-  const idx = new Map<
-    string,
-    { current: number | null; prior: number | null; priorPrior: number | null }
-  >();
-  for (const fact of data.facts) {
-    const ctx = data.contexts.get(fact.contextRef);
-    if (!ctx) continue;
-    if (ctx.dimensionCount > 1) continue; // 주석 제외
-    if (ctx.consolidated === null) continue; // segment 없는 것 제외
-    if (ctx.consolidated !== want) continue;
-    if (!ctx.periodBucket) continue;
-    const num = Number(fact.value.replace(/,/g, ""));
-    if (!Number.isFinite(num)) continue;
-    const row = idx.get(fact.tag) ?? { current: null, prior: null, priorPrior: null };
-    row[ctx.periodBucket] = num;
-    idx.set(fact.tag, row);
-  }
-  return idx;
+type PeriodBucket = keyof Statements["periods"];
+const BUCKETS: PeriodBucket[] = ["current", "prior", "priorPrior"];
+// 원문·지수·소수 자릿수를 제한한 뒤에만 BigInt와 10의 거듭제곱을 만든다.
+// 두 수를 곱한 뒤에도 소수 자릿수는 최대 648자리다.
+const MAX_SCALE = 324;
+type Decimal = { coefficient: bigint; scale: number; value: number };
+const power10 = (places: number) => 10n ** BigInt(places);
+const magnitude = (n: bigint) => n < 0n ? -n : n;
+
+function parseDecimal(text: string): Decimal | null {
+  if (text.length > 512) return null;
+  const match = /^([+-]?)(?:(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/.exec(text);
+  if (!match) return null;
+  const exponent = Number(match[5] ?? 0);
+  if (Math.abs(exponent) > MAX_SCALE) return null;
+  const fraction = match[3] ?? match[4] ?? "";
+  const digits = (match[2] ?? "").replace(/,/g, "") + fraction;
+  let scale = fraction.length - exponent;
+  let end = digits.length;
+  while (scale > 0 && end && digits[end - 1] === "0") { end--; scale--; }
+  if (!end) return { coefficient: 0n, scale: 0, value: 0 };
+  const value = Number(text.replace(/,/g, ""));
+  if (scale > MAX_SCALE || !Number.isFinite(value)) return null;
+  let coefficient = BigInt(digits.slice(0, end));
+  if (value === 0) return coefficient ? null : { coefficient: 0n, scale: 0, value: 0 };
+  if (scale < 0) coefficient *= power10(-scale);
+  return { coefficient: match[1] === "-" ? -coefficient : coefficient, scale: Math.max(0, scale), value };
 }
 
-function findPeriods(
-  data: XbrlData,
-  fs_div: "consolidated" | "separate",
-): Statements["periods"] {
-  const want = fs_div === "consolidated";
-  const byBucket: Record<
-    "current" | "prior" | "priorPrior",
-    { end?: string; start?: string } | null
-  > = { current: null, prior: null, priorPrior: null };
-  for (const ctx of data.contexts.values()) {
-    if (ctx.dimensionCount > 1) continue;
-    if (ctx.consolidated === null || ctx.consolidated !== want) continue;
-    if (!ctx.periodBucket) continue;
-    if (byBucket[ctx.periodBucket]) continue;
-    byBucket[ctx.periodBucket] = {
-      end: ctx.endDate ?? ctx.instant,
-      start: ctx.startDate,
-    };
+function decimalText(coefficient: bigint, scale: number): string {
+  if (!scale) return coefficient.toString();
+  const digits = magnitude(coefficient).toString().padStart(scale + 1, "0");
+  const fraction = digits.slice(-scale).replace(/0+$/, "");
+  return (coefficient < 0n ? "-" : "") + digits.slice(0, -scale) + (fraction ? "." + fraction : "");
+}
+
+const SKIP_LABELS = {
+  missing_value: "금액 또는 기준일 누락",
+  conflicting_value: "중복 금액 충돌",
+  unit_mismatch: "단위 불일치",
+  unresolved_unit: "단위 미확인",
+  unresolved_child: "하위 계정 연결 누락",
+  invalid_weight: "가중치 오류",
+  ambiguous_relation: "합산 관계 불명확",
+  numeric_range: "수치 처리 범위 초과",
+};
+type SkipReason = keyof typeof SKIP_LABELS;
+type Amount = Decimal & { instant: boolean; unit?: string | null; unitRef?: string };
+type Cell = Amount | SkipReason;
+type CoreIndex = Map<string, Partial<Record<PeriodBucket, Cell>>>;
+type TableIndex = { idx: CoreIndex; periods: Statements["periods"] };
+type CoreFacts = { BS: TableIndex; flow: TableIndex; periods: Statements["periods"] };
+
+function emptyPeriods(): Statements["periods"] {
+  return { current: null, prior: null, priorPrior: null };
+}
+
+function addAmount(idx: CoreIndex, tag: string, bucket: PeriodBucket, amount: Cell) {
+  let row = idx.get(tag);
+  if (!row) {
+    row = {};
+    idx.set(tag, row);
   }
-  return byBucket;
+  const prev = row[bucket];
+  // 충돌이 확인된 칸은 뒤에 어느 금액이 다시 들어와도 풀지 않는다.
+  if (typeof prev === "string") return;
+  if (!prev || typeof amount === "string") row[bucket] = amount;
+  else if (prev.unit !== amount.unit || (prev.unit === null && prev.unitRef !== amount.unitRef)) {
+    row[bucket] = "unit_mismatch";
+  } else if (prev.coefficient !== amount.coefficient || prev.scale !== amount.scale || prev.instant !== amount.instant) {
+    row[bucket] = "conflicting_value";
+  }
+}
+
+/** 시점과 기간의 날짜를 독립적으로 정하고, 각 표와 계산 검증이 같은 금액을 참조한다. */
+function indexCoreFacts(
+  data: XbrlData,
+  opts: { fs_div: "consolidated" | "separate"; sections: ("BS" | "IS" | "CF")[] },
+): CoreFacts {
+  const want = opts.fs_div === "consolidated";
+  const BS: TableIndex = { idx: new Map(), periods: emptyPeriods() };
+  const flow: TableIndex = { idx: new Map(), periods: emptyPeriods() };
+  const candidates: {
+    tag: string;
+    bucket: PeriodBucket;
+    end: string;
+    start?: string;
+    instant: boolean;
+    amount: Cell;
+  }[] = [];
+  for (const fact of data.facts) {
+    const ctx = data.contexts.get(fact.contextRef);
+    if (!ctx?.periodBucket || ctx.matchesEntity === false || ctx.dimensionCount > 1 || ctx.consolidated !== want) continue;
+    const bucket = ctx.periodBucket;
+    const instant = ctx.periodType === "instant";
+    const end = instant ? ctx.instant : ctx.endDate;
+    const start = instant ? undefined : ctx.startDate || undefined;
+    const text = fact.value.trim();
+    if (!end || !text) continue;
+    const decimal = parseDecimal(text);
+    // 문자열 주석은 기간 선택에 참여하지 않는다. 수치 범위를 벗어난 금액은 결측으로 둔다.
+    if (!decimal && !/^[+-]?(?:\d[\d,]*(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?$/.test(text)) continue;
+    const unit = fact.unit ?? (fact.unitRef || fact.unit === null ? null : undefined);
+    const amount: Cell = decimal ? { ...decimal, instant, unit, unitRef: fact.unitRef } : "numeric_range";
+    candidates.push({ tag: fact.tag, bucket, end, start, instant, amount });
+
+    // 최신 종료일이 같으면 분기보다 시작일이 이른 누적을 쓴다.
+    const dates = instant ? BS.periods : flow.periods;
+    const prev = dates[bucket];
+    if (!prev?.end || end > prev.end || (end === prev.end && start && (!prev.start || start < prev.start))) {
+      dates[bucket] = instant ? { end } : { end, start };
+    }
+  }
+
+  for (const { tag, bucket, end, start, instant, amount } of candidates) {
+    const balance = BS.periods[bucket];
+    if (instant && end === balance?.end) addAmount(BS.idx, tag, bucket, amount);
+    // 현금흐름표의 기말 현금은 전기말 재무상태표가 아니라 현금흐름 기간의 종료일에 맞춘다.
+    // 한 열에 시점과 기간 중 하나만 있으면 종전처럼 그 자료를 두 표에서 사용할 수 있다.
+    const period = flow.periods[bucket] ?? balance;
+    if (period?.end === end && (instant || period.start === start)) {
+      addAmount(flow.idx, tag, bucket, amount);
+      if (!balance) addAmount(BS.idx, tag, bucket, amount);
+    }
+  }
+
+  // 상위 periods는 단일 표의 날짜를 따르고, 두 종류가 함께 있으면 기존 최신 종료일을 유지한다.
+  const periods = emptyPeriods();
+  const wantBS = opts.sections.includes("BS");
+  const wantFlow = opts.sections.some((s) => s !== "BS");
+  for (const bucket of BUCKETS) {
+    const balance = BS.periods[bucket] ?? flow.periods[bucket];
+    const duration = flow.periods[bucket] ?? balance;
+    BS.periods[bucket] = balance;
+    flow.periods[bucket] = duration;
+    periods[bucket] = wantBS && (!wantFlow || (balance?.end ?? "") > (duration?.end ?? "")) ? balance : duration;
+  }
+  return { BS, flow, periods };
+}
+
+function makeTable(
+  index: TableIndex,
+  nodes: { tag: string; depth?: number }[],
+  labels: Map<string, string>,
+): StatementTable {
+  const rows: StatementRow[] = [];
+  for (const { tag, depth } of nodes) {
+    const values = index.idx.get(tag);
+    if (!values || !BUCKETS.some((bucket) => typeof values[bucket] === "object")) continue;
+    const row: StatementRow = {
+      tag,
+      label: resolveLabel(tag, labels),
+      ...(depth === undefined ? {} : { depth }),
+      current: null, prior: null, priorPrior: null,
+    };
+    for (const bucket of BUCKETS) {
+      const cell = values[bucket];
+      if (typeof cell !== "object") continue;
+      row[bucket] = cell.value;
+      if (cell.scale || !Number.isSafeInteger(cell.value)) {
+        (row.exact_values ??= {})[bucket] = decimalText(cell.coefficient, cell.scale);
+      }
+      if (cell.unit !== undefined) (row.units ??= {})[bucket] = cell.unit ?? "단위 미확인";
+    }
+    rows.push(row);
+  }
+  return { periods: index.periods, rows };
 }
 
 export function buildStatements(
   data: XbrlData,
   opts: { fs_div: "consolidated" | "separate"; sections: ("BS" | "IS" | "CF")[] },
 ): Statements {
-  const idx = indexCoreFacts(data, opts.fs_div);
-  const periods = findPeriods(data, opts.fs_div);
-
-  function makeTable(tags: string[]): StatementTable {
-    const rows: StatementRow[] = [];
-    for (const tag of tags) {
-      const v = idx.get(tag);
-      if (!v) continue;
-      if (v.current == null && v.prior == null && v.priorPrior == null) continue;
-      rows.push({
-        tag,
-        label: resolveLabel(tag, data.labels),
-        current: v.current,
-        prior: v.prior,
-        priorPrior: v.priorPrior,
-      });
-    }
-    return { rows };
-  }
-
+  const core = indexCoreFacts(data, opts);
+  const tags = { BS: BS_TAGS, IS: IS_TAGS, CF: CF_TAGS };
   const statements: Statements["statements"] = {};
-  if (opts.sections.includes("BS")) statements.BS = makeTable(BS_TAGS);
-  if (opts.sections.includes("IS")) statements.IS = makeTable(IS_TAGS);
-  if (opts.sections.includes("CF")) statements.CF = makeTable(CF_TAGS);
-
-  return { periods, fs_div: opts.fs_div, mode: "whitelist", statements };
+  for (const sec of opts.sections) {
+    const index = sec === "BS" ? core.BS : core.flow;
+    statements[sec] = makeTable(index, tags[sec].map((tag) => ({ tag })), data.labels);
+  }
+  return { periods: core.periods, fs_div: opts.fs_div, mode: "whitelist", statements };
 }
 
 // ── Full (taxonomy-driven) statement builder ───────────
@@ -655,6 +857,42 @@ const SECTION_ROLE: Record<"BS" | "IS" | "CF", RoleInfo["statementType"][]> = {
   CF: ["CF"],
 };
 
+/** 같은 역할의 표시 파일에서 나뉜 하위 트리를 계정 태그로 다시 잇는다. */
+function joinPresentation(parts: RolePresentation[]): PresentationNode[] {
+  if (parts.length === 1) return parts[0].nodes;
+  const children = new Map<string | null, Map<string, PresentationNode>>();
+  const nested = new Set<string>();
+  for (const { nodes } of parts) {
+    for (const node of nodes) {
+      if (node.parent !== null) nested.add(node.tag);
+      let siblings = children.get(node.parent);
+      if (!siblings) {
+        siblings = new Map();
+        children.set(node.parent, siblings);
+      }
+      const prev = siblings.get(node.tag);
+      if (!prev || node.order < prev.order) siblings.set(node.tag, node);
+    }
+  }
+
+  // 다른 파일에서 부모가 확인된 계정은 최상단에 한 번 더 표시하지 않는다.
+  for (const tag of nested) children.get(null)?.delete(tag);
+  const result: PresentationNode[] = [];
+  const visit = (parent: string | null, depth: number) => {
+    const siblings = children.get(parent);
+    if (!siblings || depth > MAX_PRESENTATION_DEPTH) return;
+    children.delete(parent); // 여러 경로로 만난 하위 트리는 한 번만 펼친다.
+    const ordered = [...siblings.values()].sort((a, b) =>
+      a.order - b.order || (a.tag < b.tag ? -1 : a.tag > b.tag ? 1 : 0));
+    for (const node of ordered) {
+      result.push({ ...node, depth });
+      visit(node.tag, depth + 1);
+    }
+  };
+  visit(null, 0);
+  return result;
+}
+
 /** presentation linkbase 트리를 기반으로 full 재무제표 구성. 원본 항목 순서/계층 보존. */
 export function buildStatementsFull(
   data: XbrlData,
@@ -663,148 +901,230 @@ export function buildStatementsFull(
   if (!data.taxonomy) {
     throw new Error("buildStatementsFull requires taxonomy — parse with loadTaxonomy:true");
   }
-  const idx = indexCoreFacts(data, opts.fs_div);
-  const periods = findPeriods(data, opts.fs_div);
+  const core = indexCoreFacts(data, opts);
 
   function pickPresentation(sec: "BS" | "IS" | "CF"): RolePresentation | null {
     const wantTypes = SECTION_ROLE[sec];
-    // 우선 동일 fs_div & 첫 매칭 타입 — 여러 role 있을 수 있으니 첫 매치만.
+    // 표 종류와 연결 구분이 같아도 첫 번째 역할과 URI가 다른 표는 섞지 않는다.
     for (const t of wantTypes) {
       const hit = data.taxonomy!.presentations.find(
         (p) => p.info.statementType === t && p.info.fs_div === opts.fs_div,
       );
-      if (hit) return hit;
+      if (hit) {
+        const parts = data.taxonomy!.presentations.filter((p) => p.info.roleUri === hit.info.roleUri);
+        return { info: hit.info, nodes: joinPresentation(parts) };
+      }
     }
     return null;
-  }
-
-  function makeTable(pres: RolePresentation): StatementTable {
-    const rows: StatementRow[] = [];
-    for (const node of pres.nodes) {
-      const v = idx.get(node.tag);
-      if (!v) continue;
-      if (v.current == null && v.prior == null && v.priorPrior == null) continue;
-      rows.push({
-        tag: node.tag,
-        label: resolveLabel(node.tag, data.labels),
-        depth: node.depth,
-        current: v.current,
-        prior: v.prior,
-        priorPrior: v.priorPrior,
-      });
-    }
-    return { rows };
   }
 
   const statements: Statements["statements"] = {};
   for (const sec of opts.sections) {
     const pres = pickPresentation(sec);
-    if (pres) statements[sec] = makeTable(pres);
+    if (pres) statements[sec] = makeTable(sec === "BS" ? core.BS : core.flow, pres.nodes, data.labels);
   }
 
-  // calculation linkbase 검증 — 5원 이상 && 0.1% 이상 차이만 보고 (부동소수 잡음 제거)
-  const { violations, checked } = validateCalculations(data, idx, opts.fs_div);
+  // 공시 단위로 차이가 5 이상이며 기재액 대비 0.1% 이상인 합계를 보고한다.
+  const { violations, checked, skipped } = validateCalculations(data, core, opts.fs_div);
 
   return {
-    periods,
+    periods: core.periods,
     fs_div: opts.fs_div,
     mode: "full",
     statements,
     validations: violations,
     validation_count: checked,
+    validation_skipped: skipped,
   };
+}
+
+/** 동일한 역할·상위 계정 안에서 XBRL 2.1 §3.5.3.9.7의 동등 관계만 우선순위로 정리한다. */
+function effectiveRelations(relations: CalcRelation[]): CalcRelation[] | SkipReason {
+  const winners = new Map<string, CalcRelation>();
+  for (const rel of relations) {
+    if (!rel.child) return "unresolved_child";
+    const weight = parseDecimal(rel.weight_text ?? String(rel.weight));
+    if (!weight?.coefficient) return "invalid_weight";
+    const order = parseDecimal(rel.order_text ?? String(rel.order ?? 1));
+    const priority = rel.priority ?? 0;
+    if (!order || !Number.isSafeInteger(priority)
+        || (rel.use !== undefined && rel.use !== "optional" && rel.use !== "prohibited")) {
+      return "ambiguous_relation";
+    }
+    const attrs = Object.entries(rel.attributes ?? {}).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+    const key = JSON.stringify([rel.child, decimalText(weight.coefficient, weight.scale),
+      decimalText(order.coefficient, order.scale), attrs]);
+    const prev = winners.get(key);
+    if (!prev || priority > (prev.priority ?? 0)
+        || (priority === (prev.priority ?? 0) && rel.use === "prohibited")) {
+      winners.set(key, rel);
+    }
+  }
+  const active = new Map<string, CalcRelation>();
+  for (const rel of winners.values()) {
+    if (rel.use === "prohibited") continue;
+    // 서로 다른 동등 그룹의 우선순위는 비교하지 않는다. 같은 자식을 임의로 두 번 더하지 않는다.
+    if (active.has(rel.child)) return "ambiguous_relation";
+    active.set(rel.child, rel);
+  }
+  return [...active.values()];
 }
 
 function validateCalculations(
   data: XbrlData,
-  idx: ReturnType<typeof indexCoreFacts>,
+  core: CoreFacts,
   fs_div: "consolidated" | "separate",
-): { violations: CalcViolation[]; checked: number } {
+) {
+  const skipped: Partial<Record<SkipReason, number>> = {};
+  const skip = (reason: SkipReason) => { skipped[reason] = (skipped[reason] ?? 0) + 1; };
   const out: CalcViolation[] = [];
   let checked = 0;
   // 같은 합계가 여러 표에 나온다(당기순이익은 손익·자본변동·현금흐름표). 표마다 따로 더해야
   // 하위 항목이 겹쳐 더해지지 않는다.
-  const byParent = new Map<string, { parent: string; rels: CalcRelation[] }>();
+  const byParent = new Map<string, { table: TableIndex; parent: string; rels: CalcRelation[] }>();
   for (const rc of data.taxonomy?.calculations ?? []) {
     if (rc.info.fs_div !== fs_div) continue;
+    const table = rc.info.statementType === "BS" ? core.BS : core.flow;
     for (const rel of rc.relations) {
       const key = `${rc.info.roleUri} ${rel.parent}`;
       let group = byParent.get(key);
-      if (!group) { group = { parent: rel.parent, rels: [] }; byParent.set(key, group); }
+      if (!group) { group = { table, parent: rel.parent, rels: [] }; byParent.set(key, group); }
       group.rels.push(rel);
     }
   }
-  const periods: ("current" | "prior" | "priorPrior")[] = ["current", "prior", "priorPrior"];
-  for (const { parent, rels } of byParent.values()) {
-    const pv = idx.get(parent);
-    if (!pv) continue;
-    for (const period of periods) {
-      const actual = pv[period];
-      if (actual == null) continue;
-      let expected = 0;
-      let missing = 0;
-      for (const r of rels) {
-        const cv = idx.get(r.child);
-        const v = cv?.[period];
-        if (v == null) { missing++; continue; }
-        expected += v * r.weight;
+  for (const { table, parent, rels: raw } of byParent.values()) {
+    const { idx } = table;
+    const rels = effectiveRelations(raw);
+    if (!rels.length) continue; // 모두 금지된 관계라면 합산할 자식도 없다.
+    for (const period of BUCKETS) {
+      const total = idx.get(parent)?.[period];
+      if (typeof rels === "string") {
+        if (total) skip(rels);
+        continue;
       }
-      if (missing > 0) continue; // 하위 중 일부 결측 → 검증 스킵
+      if (!total) {
+        if (rels.some((r) => idx.get(r.child)?.[period] !== undefined)) skip("missing_value");
+        continue;
+      }
+      if (typeof total === "string") { skip(total); continue; }
+      if (total.unit === null) { skip("unresolved_unit"); continue; }
+
+      let scale = total.scale;
+      let sum = 0n;
+      let reason: SkipReason | undefined;
+      for (const r of rels) {
+        const child = idx.get(r.child)?.[period];
+        if (typeof child === "string") { reason = child; break; }
+        if (!child || child.instant !== total.instant) { reason = "missing_value"; break; }
+        if (child.unit === null) { reason = "unresolved_unit"; break; }
+        if (child.unit !== total.unit) { reason = "unit_mismatch"; break; }
+        const weight = parseDecimal(r.weight_text ?? String(r.weight));
+        if (!weight?.coefficient) { reason = "invalid_weight"; break; }
+        const places = child.scale + weight.scale;
+        if (places > scale) {
+          sum *= power10(places - scale);
+          scale = places;
+        }
+        sum += child.coefficient * weight.coefficient * power10(scale - places);
+      }
+      if (reason) { skip(reason); continue; }
+
+      const actual = total.coefficient * power10(scale - total.scale);
+      const diff = actual - sum;
+      const expected = Number(decimalText(sum, scale));
+      const difference = Number(decimalText(diff, scale));
+      if (!Number.isFinite(expected) || !Number.isFinite(difference)
+          || (sum !== 0n && expected === 0) || (diff !== 0n && difference === 0)) {
+        skip("numeric_range");
+        continue;
+      }
+      // 임계값 판정도 같은 자릿수의 정수끼리 한다. 기재액이 0이면 절대 차이만 비교한다.
+      if (magnitude(diff) < 5n * power10(scale) || magnitude(diff) * 1000n < magnitude(actual)) {
+        checked++;
+        continue;
+      }
+      const ratio = actual === 0n ? null : difference / Math.abs(total.value);
       checked++;
-      const diff = actual - expected;
-      const absActual = Math.abs(actual);
-      if (Math.abs(diff) < 5) continue;
-      if (absActual > 0 && Math.abs(diff) / absActual < 0.001) continue;
       out.push({
         parent,
         parent_label: resolveLabel(parent, data.labels),
         expected,
-        actual,
-        diff,
-        ratio: absActual > 0 ? diff / absActual : 0,
+        actual: total.value,
+        diff: difference,
+        ratio: ratio !== null && Number.isFinite(ratio * 100) ? ratio : null,
+        unit: total.unit,
+        exact_values: {
+          actual: decimalText(actual, scale),
+          expected: decimalText(sum, scale),
+          diff: decimalText(diff, scale),
+        },
         period,
+        dates: total.instant ? { end: table.periods[period]?.end } : table.periods[period] ?? undefined,
       });
     }
   }
-  return { violations: out, checked };
+  return { violations: out, checked, skipped };
 }
 
 // ── Markdown rendering ─────────────────────────────────
 
-function fmt(n: number | null): string {
+function fmt(n: number | null, exact?: string): string {
   if (n == null) return "-";
-  return n.toLocaleString("ko-KR");
+  if (exact === undefined) return n.toLocaleString("ko-KR");
+  const [integer, fraction] = exact.split(".");
+  const sign = integer.startsWith("-") ? "-" : "";
+  return sign + BigInt(integer.slice(sign.length)).toLocaleString("ko-KR") + (fraction ? "." + fraction : "");
 }
 
-function renderTable(title: string, table: StatementTable, periods: Statements["periods"]): string {
-  const head1 = periods.current?.end ?? "당기";
-  const head2 = periods.prior?.end ?? "전기";
-  const head3 = periods.priorPrior?.end ?? "전전기";
+function formatPeriod(dates: { start?: string; end?: string } | null | undefined, fallback: string): string {
+  if (!dates?.end) return fallback;
+  return dates.start ? `${dates.start} ~ ${dates.end}` : dates.end;
+}
+
+function renderTable(title: string, table: StatementTable, fallback: Statements["periods"]): string {
+  const periods = table.periods ?? fallback;
+  const headers = BUCKETS.map((bucket, i) => formatPeriod(periods[bucket], ["당기", "전기", "전전기"][i]));
   const lines: string[] = [
     `## ${title}`,
     "",
-    `| 계정과목 | ${head1} | ${head2} | ${head3} |`,
+    `| 계정과목 | ${headers.join(" | ")} |`,
     "| --- | ---: | ---: | ---: |",
   ];
   for (const r of table.rows) {
     const indent = r.depth && r.depth > 0 ? "&nbsp;".repeat(r.depth * 2) + " " : "";
-    lines.push(`| ${indent}${r.label} | ${fmt(r.current)} | ${fmt(r.prior)} | ${fmt(r.priorPrior)} |`);
+    const amounts = BUCKETS.map((bucket) => {
+      const number = fmt(r[bucket], r.exact_values?.[bucket]);
+      const unit = r.units?.[bucket];
+      return unit ? number + " " + unit : number;
+    });
+    lines.push(`| ${indent}${r.label} | ${amounts.join(" | ")} |`);
   }
   return lines.join("\n");
 }
 
-function renderValidations(vs: CalcViolation[], checked: number): string {
-  if (checked === 0) return "## 계산 검증\n\n대조할 수 있는 합계가 없습니다 (calculation linkbase 기준).";
-  if (vs.length === 0) return `## 계산 검증\n\n✅ 합계 ${checked}건 대조, 0.1%·5원을 넘는 차이 없음 (공시 전체의 calculation linkbase 기준).`;
-  const lines: string[] = ["## 계산 검증", "", `⚠️ ${vs.length}건 불일치 (0.1% 또는 5원 초과).`, ""];
-  lines.push("| 계정 | 기간 | 기재값 | 합산기대값 | 차이 | 비율 |");
-  lines.push("| --- | --- | ---: | ---: | ---: | ---: |");
+function renderValidations(vs: CalcViolation[], checked: number, skipped: Statements["validation_skipped"]): string {
+  const lines = ["## 계산 검증", ""];
+  const reasons = (Object.keys(skipped ?? {}) as SkipReason[])
+    .map((key) => `${SKIP_LABELS[key]} ${skipped![key]}건`);
+  if (!checked) lines.push("대조할 수 있는 합계가 없습니다 (calculation linkbase 기준).");
+  else if (!vs.length) {
+    lines.push(`${reasons.length ? "" : "✅ "}합계 ${checked}건 대조, 기준을 충족하는 차이 없음.`);
+  } else {
+    lines.push(`⚠️ 합계 ${checked}건 대조, ${vs.length}건 불일치.`);
+  }
+  if (checked) lines.push("불일치 기준은 공시 단위로 절대 차이 5 이상이며 기재액 대비 0.1% 이상입니다. 기재액이 0이면 절대 차이만 봅니다.");
+  if (reasons.length) lines.push("검증 제외 · " + reasons.join(", "));
+  if (!vs.length) return lines.join("\n");
+  lines.push("", "| 계정 | 기간 | 기재값 | 합산기대값 | 차이 | 비율 | 단위 |");
+  lines.push("| --- | --- | ---: | ---: | ---: | ---: | --- |");
   for (const v of vs.slice(0, 20)) {
+    const exact = v.exact_values;
+    const ratio = v.actual === 0 || v.ratio === null ? "—" : (v.ratio * 100).toFixed(2) + "%";
     lines.push(
-      `| ${v.parent_label} | ${v.period} | ${fmt(v.actual)} | ${fmt(v.expected)} | ${fmt(v.diff)} | ${(v.ratio * 100).toFixed(2)}% |`,
+      `| ${v.parent_label} | ${formatPeriod(v.dates, v.period)} | ${fmt(v.actual, exact?.actual)} | ${fmt(v.expected, exact?.expected)} | ${fmt(v.diff, exact?.diff)} | ${ratio} | ${v.unit ?? "미확인"} |`,
     );
   }
-  if (vs.length > 20) lines.push(`| ...(+${vs.length - 20}건) | | | | | |`);
+  if (vs.length > 20) lines.push(`| ...(+${vs.length - 20}건) | | | | | | |`);
   return lines.join("\n");
 }
 
@@ -814,7 +1134,7 @@ export function renderMarkdown(st: Statements): string {
   parts.push(
     `# 재무제표 (${st.fs_div === "consolidated" ? "연결" : "별도"}, ${modeLabel})`,
     "",
-    "※ 값 단위: 원. 표시되지 않은 계정과 모든 기간이 공시에 기재되지 않은 경우 생략.",
+    "※ 공시 단위는 숫자 옆에 표시합니다. 단위 표시가 없으면 미확인이며, 모든 기간의 값을 확인할 수 없는 계정은 생략합니다.",
     "",
   );
   if (st.statements.BS) parts.push(renderTable("재무상태표 (BS)", st.statements.BS, st.periods), "");
@@ -822,6 +1142,6 @@ export function renderMarkdown(st: Statements): string {
     parts.push(renderTable("손익계산서 (IS)", st.statements.IS, st.periods), "");
   if (st.statements.CF)
     parts.push(renderTable("현금흐름표 (CF)", st.statements.CF, st.periods), "");
-  if (st.validations) parts.push(renderValidations(st.validations, st.validation_count ?? 0), "");
+  if (st.validations) parts.push(renderValidations(st.validations, st.validation_count ?? 0, st.validation_skipped), "");
   return parts.join("\n");
 }
