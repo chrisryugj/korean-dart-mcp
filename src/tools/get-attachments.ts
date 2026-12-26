@@ -14,6 +14,7 @@
  */
 
 import { z } from "zod";
+import { DOMParser } from "@xmldom/xmldom";
 import { parse as kordocParse } from "kordoc";
 import { defineTool } from "./_helpers.js";
 import { safeUnzipToMemory } from "../utils/safe-zip.js";
@@ -23,6 +24,7 @@ import { VERSION } from "../version.js";
 // 확인하고 필요하면 차단할 수 있어야 한다.
 const USER_AGENT = `korean-dart-mcp/${VERSION} (+https://github.com/chrisryugj/korean-dart-mcp)`;
 const DART_ORIGIN = "https://dart.fss.or.kr";
+const MAX_REDIRECTS = 5;
 
 // 주의: 아래 뷰어/다운로드 경로는 dart.fss.or.kr/robots.txt 가 크롤러에 대해
 // Disallow 로 지정한 경로다(/dsaf001/main.do, /pdf/download/). 이 도구는 사용자가
@@ -42,7 +44,7 @@ const Input = z
     filename: z
       .string()
       .optional()
-      .describe("extract 모드에서 정확한 파일명 (부분일치 폴백 없음)"),
+      .describe("extract 모드에서 정확한 파일명 (주소가 다른 동명 파일은 index도 지정)"),
     index: z
       .number()
       .int()
@@ -70,7 +72,7 @@ const Input = z
       .min(0)
       .optional()
       .describe(
-        "ZIP 첨부 extract 시 내부 파일 index (0-based). 미지정 & ZIP 인 경우 내부 파일 목록만 반환.",
+        "ZIP 첨부 안에서 추출할 파일의 index(0부터 시작). 생략하면 전체 목록(all_entries)과 추출 대상(entries)을 반환합니다.",
       ),
   })
   .refine(
@@ -104,40 +106,89 @@ function detectFormat(filename: string): string {
   return "unknown";
 }
 
-/** 뷰어 HTML 에서 첫 번째 `node[12]['dcmNo']` 추출. 단일-페이지 viewDoc() 도 폴백. */
-function extractDcmNo(html: string, rcptNo: string): string | null {
-  const nodeRe = new RegExp(
-    `node[12]\\['rcpNo'\\]\\s*=\\s*"${rcptNo}";\\s*node[12]\\['dcmNo'\\]\\s*=\\s*"(\\d+)"`,
-  );
-  const nodeMatch = nodeRe.exec(html);
-  if (nodeMatch) return nodeMatch[1];
-
-  const singleRe = /viewDoc\('(\d+)',\s*'(\d+)'/;
-  const s = singleRe.exec(html);
-  return s?.[2] ?? null;
+function canParseZipEntry(format: string): boolean {
+  return format !== "unknown" && format !== "zip";
 }
 
-/** 다운로드 페이지 HTML 에서 첨부 테이블 행 추출. 주석 블록은 먼저 제거. */
-function parseAttachmentTable(html: string): Array<{ filename: string; href: string }> {
+/** 같은 노드의 접수번호와 문서번호만 짝짓는다. 단일 페이지도 요청한 접수번호로 한정한다. */
+function extractDcmNo(html: string, rcptNo: string): string | null {
+  const nodeRe = new RegExp(
+    String.raw`\b(node[12])\[['"]rcpNo['"]\]\s*=\s*['"]${rcptNo}['"];\s*\1\[['"]dcmNo['"]\]\s*=\s*['"](\d+)['"]`,
+  );
+  const nodeMatch = nodeRe.exec(html);
+  if (nodeMatch) return nodeMatch[2];
+
+  const singleRe = new RegExp(String.raw`\bviewDoc\s*\(\s*['"]${rcptNo}['"]\s*,\s*['"](\d+)['"]`);
+  return singleRe.exec(html)?.[1] ?? null;
+}
+
+/** 첨부 링크와 매 이동 주소에 같은 출처·접수번호 기준을 적용한다. */
+function dartUrl(href: string, rceptNo: string, base?: string): URL | null {
+  let url: URL;
+  try {
+    url = new URL(href, base);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "https:" || url.origin !== DART_ORIGIN || url.username || url.password) return null;
+  // 접수번호가 없는 주소는 허용하되, 중복 키라도 명시한 번호가 모두 일치해야 한다.
+  for (const [key, value] of url.searchParams) {
+    if (/^(?:rcp|rcpt|rcept)_?no$/i.test(key) && value !== rceptNo) return null;
+  }
+  return url;
+}
+
+/** 파일명 칸과 바로 옆 다운로드 링크만 읽는다. 페이지의 다른 영역은 HTML 파싱에서 제외한다. */
+function parseAttachmentTable(html: string, pageUrl: string, rceptNo: string): Attachment[] {
   const cleaned = html.replace(/<!--[\s\S]*?-->/g, "");
   const rowRe =
-    /<td class="tL">\s*([^<]+?)\s*<\/td>\s*<td>\s*<a class="btnFile"\s+href="([^"]+)"/g;
-  const rows: Array<{ filename: string; href: string }> = [];
-  for (const m of cleaned.matchAll(rowRe)) {
-    rows.push({ filename: m[1].trim(), href: m[2] });
+    /<td\b[^>]*>(?:(?!<\/?td\b)[\s\S])*?<\/td\s*>\s*<td\b[^>]*>\s*<a\b(?:[^"'>]|"[^"]*"|'[^']*')*>/gi;
+  const parser = new DOMParser({ onError: () => {} });
+  const rows: Attachment[] = [];
+  for (const [pair] of cleaned.matchAll(rowRe)) {
+    // HTML 파서가 속성 순서·따옴표 차이를 처리하고 파일명과 주소의 문자 참조를 한 번만 푼다.
+    const doc = parser.parseFromString(`<tr>${pair}</a></td></tr>`, "text/html");
+    const cells = doc.getElementsByTagName("td");
+    const link = cells[1]?.getElementsByTagName("a")[0];
+    if (!cells[0]?.getAttribute("class")?.split(/\s+/).includes("tL")) continue;
+    if (!link?.getAttribute("class")?.split(/\s+/).includes("btnFile")) continue;
+    const filename = cells[0].textContent?.trim();
+    const href = link.getAttribute("href")?.trim();
+    if (!filename || !href) continue;
+    const url = dartUrl(href, rceptNo, pageUrl);
+    if (!url) continue;
+    rows.push({ index: rows.length, filename, download_url: url.href, format: detectFormat(filename) });
   }
   return rows;
 }
 
-async function fetchHtml(url: string): Promise<string> {
-  const res = await fetch(url, { headers: { "User-Agent": USER_AGENT } });
-  if (!res.ok) throw new Error(`DART viewer fetch 실패: ${url} → HTTP ${res.status}`);
-  return await res.text();
+async function fetchDart(url: string, rceptNo: string) {
+  let current = dartUrl(url, rceptNo);
+  const seen = new Set<string>();
+  while (current) {
+    // 조각 식별자는 서버로 보내지 않으므로 같은 주소의 순환으로 본다.
+    current.hash = "";
+    const address = current.href;
+    if (seen.has(address)) throw new Error("DART 이동 주소가 순환합니다.");
+    if (seen.size > MAX_REDIRECTS) throw new Error("DART 이동 횟수 한도를 넘었습니다.");
+    seen.add(address);
+    const res = await fetch(address, { headers: { "User-Agent": USER_AGENT }, redirect: "manual" });
+    if (res.ok) return { res, finalUrl: address };
+
+    await res.body?.cancel();
+    if (![301, 302, 303, 307, 308].includes(res.status)) {
+      throw new Error(`DART 요청 실패: HTTP ${res.status}`);
+    }
+    // 여러 Location 헤더가 하나로 합쳐지면 이동할 주소를 임의로 고르지 않는다.
+    const location = res.headers.get("location")?.trim();
+    if (!location || /,\s/.test(location)) throw new Error("DART 이동 주소가 없거나 모호합니다.");
+    current = dartUrl(location, rceptNo, address);
+  }
+  throw new Error("DART 요청 주소의 출처 또는 접수번호를 확인할 수 없습니다.");
 }
 
-async function fetchBinary(url: string): Promise<Buffer> {
-  const res = await fetch(url, { headers: { "User-Agent": USER_AGENT } });
-  if (!res.ok) throw new Error(`DART 첨부 다운로드 실패: ${url} → HTTP ${res.status}`);
+async function fetchBinary(url: string, rceptNo: string): Promise<Buffer> {
+  const { res } = await fetchDart(url, rceptNo);
   return Buffer.from(await res.arrayBuffer());
 }
 
@@ -158,8 +209,8 @@ interface ListResult {
 
 async function listAttachments(rcept_no: string): Promise<ListResult> {
   const viewerUrl = `${DART_ORIGIN}/dsaf001/main.do?rcpNo=${rcept_no}`;
-  const viewerHtml = await fetchHtml(viewerUrl);
-  const dcm_no = extractDcmNo(viewerHtml, rcept_no);
+  const viewer = await fetchDart(viewerUrl, rcept_no);
+  const dcm_no = extractDcmNo(await viewer.res.text(), rcept_no);
   if (!dcm_no) {
     // 거래소공시(pblntf_ty=I) 등 일부는 DART 뷰어에 dcm_no 가 내재되지 않아
     // 첨부파일 다운로드 링크 자체가 존재하지 않는다. DART 표준 API·스크래핑 모두
@@ -175,14 +226,8 @@ async function listAttachments(rcept_no: string): Promise<ListResult> {
     };
   }
   const dlPageUrl = `${DART_ORIGIN}/pdf/download/main.do?rcp_no=${rcept_no}&dcm_no=${dcm_no}`;
-  const dlHtml = await fetchHtml(dlPageUrl);
-  const rows = parseAttachmentTable(dlHtml);
-  const attachments: Attachment[] = rows.map((r, i) => ({
-    index: i,
-    filename: r.filename,
-    download_url: r.href.startsWith("http") ? r.href : `${DART_ORIGIN}${r.href}`,
-    format: detectFormat(r.filename),
-  }));
+  const page = await fetchDart(dlPageUrl, rcept_no);
+  const attachments = parseAttachmentTable(await page.res.text(), page.finalUrl, rcept_no);
   return {
     dcm_no,
     viewer_url: viewerUrl,
@@ -218,6 +263,25 @@ export const getAttachmentsTool = defineTool({
       return { items, total, truncated: total > args.outline_max_items };
     };
 
+    const bodyResult = (markdown: string | null | undefined) => {
+      if (!markdown?.trim()) {
+        return {
+          supported: false,
+          error_code: "EMPTY_MARKDOWN",
+          error: "첨부 파일에서 본문을 추출하지 못했습니다.",
+        };
+      }
+      const truncated = markdown.length > args.truncate_at;
+      let end = args.truncate_at;
+      // 길이 단위는 UTF-16을 유지하면서 보조문자를 반으로 자르지 않는다.
+      if (truncated && /[\uD800-\uDBFF]/.test(markdown[end - 1]) && /[\uDC00-\uDFFF]/.test(markdown[end])) end--;
+      return {
+        char_count: markdown.length,
+        truncated,
+        markdown: truncated ? markdown.slice(0, end) : markdown,
+      };
+    };
+
     if (args.mode === "list") {
       return {
         rcept_no: args.rcept_no,
@@ -247,7 +311,17 @@ export const getAttachmentsTool = defineTool({
     // extract 모드
     let target: Attachment | undefined;
     if (args.filename) {
-      target = info.attachments.find((a) => a.filename === args.filename);
+      const matches = info.attachments.filter((a) => a.filename === args.filename);
+      target = matches[0];
+      // 동일 링크가 반복된 경우에는 파일명만으로도 대상이 정해진다.
+      if (new Set(matches.map((a) => a.download_url)).size > 1) {
+        target = matches.find((a) => a.index === args.index);
+        if (!target) {
+          throw new Error(
+            `동명 첨부 "${args.filename}"의 index를 지정하세요. 선택 가능 번호: ${matches.map((a) => a.index).join(", ")}`,
+          );
+        }
+      }
       if (!target) {
         throw new Error(
           `파일명 일치 없음: "${args.filename}". 사용 가능: ${info.attachments
@@ -265,6 +339,10 @@ export const getAttachmentsTool = defineTool({
     }
     if (!target) {
       throw new Error("extract 모드엔 filename 또는 index 필수");
+    }
+
+    if (args.zip_index !== undefined && target.format !== "zip") {
+      throw new Error("zip_index는 ZIP 첨부에만 지정할 수 있습니다.");
     }
 
     if (target.format === "unknown") {
@@ -287,16 +365,22 @@ export const getAttachmentsTool = defineTool({
           format: "zip",
           download_url: target.download_url,
           supported: false,
-          note: "XBRL ZIP 은 get_xbrl(rcept_no) 로 조회 — 파싱된 재무제표 + 원본 파일 경로 제공.",
+          note:
+            "get_xbrl에 같은 rcept_no를 넣고 report를 공시 종류에 맞게 지정하세요. " +
+            "1분기는 q1, 반기는 half, 3분기는 q3, 사업보고서는 annual(기본값)입니다. " +
+            "format은 raw(기본값)로 원본 파일을 저장하고 경로를 받거나, " +
+            "markdown으로 주요 계정을, markdown_full로 전체 계정과 계산 검증 결과를 조회할 수 있습니다.",
         };
       }
-      const zipBuf = await fetchBinary(target.download_url);
+      const zipBuf = await fetchBinary(target.download_url, args.rcept_no);
       const innerFiles = await extractZipEntries(zipBuf);
-      const parsable = innerFiles
-        .map((f, i) => ({ ...f, index: i, format: detectFormat(f.name) }))
-        .filter((f) => f.format !== "zip" && f.format !== "unknown");
-
       if (args.zip_index === undefined) {
+        // 기존 entries는 그대로 순회해 추출할 수 있게 두고 전체 목록에도 같은 원본 번호를 쓴다.
+        const allEntries = innerFiles.map((f, index) => {
+          const format = detectFormat(f.name);
+          return { index, name: f.name, size_bytes: f.data.length, format, parsable: canParseZipEntry(format) };
+        });
+        const entries = allEntries.filter((f) => f.parsable).map(({ parsable, ...entry }) => entry);
         return {
           rcept_no: args.rcept_no,
           filename: target.filename,
@@ -305,14 +389,12 @@ export const getAttachmentsTool = defineTool({
           size_bytes: zipBuf.length,
           zip_mode: "list",
           total_entries: innerFiles.length,
-          parsable_count: parsable.length,
-          entries: parsable.map((f) => ({
-            index: f.index,
-            name: f.name,
-            size_bytes: f.data.length,
-            format: f.format,
-          })),
-          note: "zip_index 를 지정하면 해당 파일을 kordoc 으로 파싱한다.",
+          parsable_count: entries.length,
+          entries,
+          all_entries: allEntries,
+          note:
+            "all_entries는 전체 파일 목록입니다. parsable은 확장자 기준 추출 가능 여부입니다. " +
+            "entries에 있는 파일의 index를 zip_index로 지정하면 추출을 시도합니다.",
         };
       }
 
@@ -323,7 +405,7 @@ export const getAttachmentsTool = defineTool({
         );
       }
       const innerFmt = detectFormat(inner.name);
-      if (innerFmt === "unknown" || innerFmt === "zip") {
+      if (!canParseZipEntry(innerFmt)) {
         return {
           rcept_no: args.rcept_no,
           filename: target.filename,
@@ -348,8 +430,6 @@ export const getAttachmentsTool = defineTool({
           error_code: innerParsed.code,
         };
       }
-      const innerMd = innerParsed.markdown ?? "";
-      const innerTruncated = innerMd.length > args.truncate_at;
       return {
         rcept_no: args.rcept_no,
         filename: target.filename,
@@ -357,16 +437,14 @@ export const getAttachmentsTool = defineTool({
         zip_inner_format: innerFmt,
         file_type_detected: innerParsed.fileType,
         size_bytes: innerSize,
-        char_count: innerMd.length,
-        truncated: innerTruncated,
-        markdown: innerTruncated ? innerMd.slice(0, args.truncate_at) : innerMd,
+        ...bodyResult(innerParsed.markdown),
         warnings: innerParsed.warnings ?? [],
         outline: truncOutline(innerParsed.outline),
         metadata: innerParsed.metadata ?? null,
       };
     }
 
-    const buf = await fetchBinary(target.download_url);
+    const buf = await fetchBinary(target.download_url, args.rcept_no);
     // kordoc 내부에서 ArrayBuffer 를 detach 할 수 있어 파싱 전에 크기 캡처
     const sizeBytes = buf.length;
     const parsed = await kordocParse(buf);
@@ -383,9 +461,6 @@ export const getAttachmentsTool = defineTool({
       };
     }
 
-    const md = parsed.markdown ?? "";
-    const truncated = md.length > args.truncate_at;
-
     return {
       rcept_no: args.rcept_no,
       filename: target.filename,
@@ -393,9 +468,7 @@ export const getAttachmentsTool = defineTool({
       file_type_detected: parsed.fileType,
       download_url: target.download_url,
       size_bytes: sizeBytes,
-      char_count: md.length,
-      truncated,
-      markdown: truncated ? md.slice(0, args.truncate_at) : md,
+      ...bodyResult(parsed.markdown),
       warnings: parsed.warnings ?? [],
       outline: truncOutline(parsed.outline),
       metadata: parsed.metadata ?? null,
