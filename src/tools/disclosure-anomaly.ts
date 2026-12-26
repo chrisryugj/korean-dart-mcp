@@ -45,7 +45,7 @@ interface DartListResp {
 }
 
 interface AuditItem {
-  bsns_year?: string; // "제55기 (당기)" 또는 "제55기". 당기가 맨 앞에 오고, 연결과 별도로 두 번 온다.
+  bsns_year?: string; // "제55기 (당기)" 또는 "제55기". 연결·별도와 전기 행의 순서는 보장되지 않는다.
   adtor?: string; // 감사인
   adt_opinion?: string; // 감사의견
   emphs_matter?: string; // 강조사항
@@ -70,8 +70,9 @@ function defaultRange(args: { start?: string; end?: string }): { bgn_de: string;
 }
 
 /** 값이 없으면 "-" 나 "해당사항 없음" 이 온다. */
-function auditText(s: string | undefined): string | null {
-  const text = s?.replace(/\s+/g, " ").trim() ?? "";
+function auditText(s: unknown): string | null {
+  if (typeof s !== "string") return null;
+  const text = s.replace(/\s+/g, " ").trim();
   return /^(-|(해당사항)?없음)?$/.test(compact(text)) ? null : text;
 }
 
@@ -90,11 +91,84 @@ export function isNonCleanOpinion(opinion: string | null): boolean {
   return /[부비]적정|한정|거절|adverse|disclaimer|(?<!un)qualified/i.test(compact(opinion));
 }
 
+/** 당기 표시를 우선하고, 표시가 없는 연결·별도도 같은 기수일 때만 합친다. */
+function currentAuditRows(items: AuditItem[], year: number, corpCode: string): {
+  rows: AuditItem[];
+  message?: string;
+} {
+  const unknown = { rows: [], message: "당기 감사정보 미확인" };
+  if (!Array.isArray(items)) return unknown;
+
+  type Period = number | "연도" | "당기";
+  const groups = new Map<Period, AuditItem[]>();
+  let marked: Period | undefined;
+  let latest = 0;
+  let previous = 0;
+  for (const item of items) {
+    if (!item || typeof item !== "object") return unknown;
+    if (item.corp_code !== undefined && item.corp_code !== corpCode) continue;
+    if (item.reprt_code !== undefined && item.reprt_code !== "11011") continue;
+    // 빈 자리 표시만 있는 행은 당기의 식별 근거도, 반대 근거도 아니다.
+    if ([item.bsns_year, item.adtor, item.adt_opinion, item.emphs_matter].every(
+      (v) => v == null || (typeof v === "string" && auditText(v) === null))) continue;
+    if (typeof item.bsns_year !== "string") return unknown;
+
+    const label = compact(item.bsns_year).replace(/（/g, "(").replace(/）/g, ")");
+    if (/전기|전년/.test(label)) {
+      if (label.includes("당기")) return unknown;
+      const prior = label.match(/제?([1-9]\d{0,3})기/);
+      if (prior) previous = Math.max(previous, Number(prior[1]));
+      continue;
+    }
+    const rest = label.replace(/^(?:\(당기\)|당기)|(?:\(당기\)|당기)$/, "");
+    const current = rest !== label;
+    const term = current ? rest.replace(/^\(([^()]+)\)$/, "$1") : rest;
+    const ordinal = term.match(/^제?([1-9]\d{0,3})기$/);
+    const calendar = term.match(/^(\d{4})(?:년도?)?$/);
+    let key: Period;
+    if (ordinal) {
+      key = Number(ordinal[1]);
+      latest = Math.max(latest, key);
+    } else if (calendar) {
+      if (Number(calendar[1]) !== year) {
+        if (current) return unknown;
+        continue;
+      }
+      key = "연도";
+    } else if (current && !term) {
+      key = "당기";
+    } else {
+      return unknown;
+    }
+    if (current) {
+      if (marked !== undefined && marked !== key) return unknown;
+      marked = key;
+    }
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key)!.push(item);
+  }
+
+  // 연도나 "당기"만 적힌 행에서 몇 기인지 역산할 수 없다.
+  if (groups.size > 1 && (groups.has("연도") || groups.has("당기"))) return unknown;
+  if (marked === undefined && latest && latest <= previous) return unknown;
+  const rows = groups.get(marked ?? (groups.has("연도") ? "연도" : latest));
+  if (!rows) return unknown;
+
+  // 접수번호의 크기나 행 순서로 정정 전후의 유효본을 추측하지 않는다.
+  const receipts = new Set(rows.map((item) => item.rcept_no));
+  if (receipts.size > 1 || rows.some(({ rcept_no }) =>
+    rcept_no !== undefined && (typeof rcept_no !== "string" || !/^\d{14}$/.test(rcept_no)))) {
+    return { rows: [], message: "당기 감사정보 미확인(접수번호 혼재 또는 오류)" };
+  }
+  return { rows };
+}
+
 export const disclosureAnomalyTool = defineTool({
   name: "disclosure_anomaly",
   description:
     "회계·거버넌스 이상 징후 스코어: 정정공시 비율, 감사인 교체, 감사의견 비적정, 자본 스트레스. " +
     "점수 0-100 + 개별 flag 와 evidence 를 구조화해 반환. " +
+    "audit_incomplete가 참이면 확인된 항목만 집계하므로 clean을 감사의견 적정으로 해석하지 마세요. " +
     "LLM 이 판단을 내릴 수 있는 데이터 프레임 제공 (직접 권고하지 않음).",
   input: Input,
   handler: async (ctx, args) => {
@@ -155,39 +229,43 @@ export const disclosureAnomalyTool = defineTool({
             reprt_code: "11011",
           });
           if (raw.status !== "000") {
-            return { year, status: raw.status, message: raw.message, items: [] as AuditItem[] };
+            const status = typeof raw.status === "string" && /^\d{3}$/.test(raw.status) ? raw.status : null;
+            return { year, status, items: [] as AuditItem[] };
           }
           return { year, status: raw.status, items: raw.list ?? [] };
-        } catch (e) {
-          return {
-            year,
-            error: e instanceof Error ? e.message : String(e),
-            items: [] as AuditItem[],
-          };
+        } catch {
+          return { year, status: null, items: [] as AuditItem[] };
         }
       }),
     );
 
     const auditTimeline = auditResults.map((r) => {
       // 당기의 연결과 별도 행을 함께 본다. 어느 한쪽만 비적정이어도 그 의견을 앞세운다.
-      const current = r.items.filter((i) => compact(i.bsns_year) === compact(r.items[0].bsns_year));
+      const { rows: current, message } = r.status === "000"
+        ? currentAuditRows(r.items, r.year, record.corp_code)
+        : { rows: [], message: r.status === "013" ? "감사정보 없음" : "감사정보 조회 실패" };
       const values = (key: "adtor" | "adt_opinion" | "emphs_matter") =>
         current.map((i) => auditText(i[key])).filter((v): v is string => v !== null);
+      const names = [...new Set(values("adtor").map(compact))];
       const opinions = values("adt_opinion");
+      const incomplete = opinions.length !== current.length || opinions.some((v) =>
+        !isNonCleanOpinion(v) && !/^(?:적정(?:의견)?|(?:unqualified|unmodified)(?:opinion)?)$/i.test(compact(v)));
       return {
         year: r.year,
-        auditor: compact(values("adtor")[0]) || null,
-        opinion: opinions.find(isNonCleanOpinion) ?? opinions[0] ?? null,
+        auditor: names.length === 1 ? names[0] : null,
+        opinion: opinions.find(isNonCleanOpinion) ?? (incomplete ? null : opinions[0] ?? null),
         emphasis: values("emphs_matter")[0] ?? null,
         status: r.status ?? null,
-        message: (r as { message?: string }).message ?? null,
+        message: message ?? (names.length > 1 ? "당기 감사인 상충" : incomplete ? "당기 감사의견 미확인"
+          : !names.length ? "당기 감사인 미확인" : null),
       };
     });
 
-    const auditors = auditTimeline.map((a) => a.auditor).filter((x): x is string => Boolean(x));
-    const uniqueAuditors = Array.from(new Set(auditors));
+    // 미확인 연도 양쪽의 감사인을 연속된 교체로 세지 않는다.
+    const auditors = auditTimeline.map((a) => a.auditor);
+    const uniqueAuditors = Array.from(new Set(auditors.filter((x): x is string => x !== null)));
     const auditorPath = auditors.filter((name, i) => name !== auditors[i - 1]);
-    const auditor_changes = Math.max(0, auditorPath.length - 1);
+    const auditor_changes = auditorPath.filter((name, i) => name && auditorPath[i - 1]).length;
 
     const nonCleanOpinions = auditTimeline.filter((a) => isNonCleanOpinion(a.opinion));
 
@@ -252,10 +330,12 @@ export const disclosureAnomalyTool = defineTool({
     const verdict: "red_flag" | "warning" | "watch" | "clean" =
       score >= 70 ? "red_flag" : score >= 40 ? "warning" : score >= 15 ? "watch" : "clean";
 
+    const auditIssues = auditTimeline.filter((a) => a.message).map((a) => a.year + "년 " + a.message);
     const summary_text = buildAnomalySummary({
       corpName: record.corp_name,
       score,
       verdict,
+      auditIssues,
       flags: flags.map((f) => f.flag),
       stats: {
         disclosures_total: disclosures.length,
@@ -267,7 +347,7 @@ export const disclosureAnomalyTool = defineTool({
       },
       bgn_de,
       end_de,
-      auditors: auditorPath,
+      auditors: auditorPath.map((name) => name ?? "미확인"),
     });
 
     return {
@@ -286,6 +366,7 @@ export const disclosureAnomalyTool = defineTool({
         auditor_changes,
         unique_auditors: uniqueAuditors,
       },
+      audit_incomplete: auditIssues.length > 0,
       audit_timeline: auditTimeline,
       note: "verdict 는 휴리스틱. 실제 투자 판단은 원문(download_document) 확인 필수.",
     };
@@ -296,6 +377,7 @@ function buildAnomalySummary(p: {
   corpName: string;
   score: number;
   verdict: string;
+  auditIssues: string[];
   flags: string[];
   stats: {
     disclosures_total: number;
@@ -313,11 +395,11 @@ function buildAnomalySummary(p: {
     red_flag: "🚨 적색경보",
     warning: "⚠️ 경고",
     watch: "👀 관찰",
-    clean: "✅ 이상 없음",
+    clean: p.auditIssues.length ? "확인된 항목만 집계" : "✅ 이상 없음",
   };
   const head = `${p.corpName} (${p.bgn_de}~${p.end_de}): ${verdictKo[p.verdict] ?? p.verdict}, 점수 ${p.score}/100.`;
 
-  const parts: string[] = [];
+  const parts: string[] = [...p.auditIssues];
   if (p.stats.amendments > 0) {
     parts.push(
       `정정공시 ${p.stats.amendments}/${p.stats.disclosures_total}건 (${(p.stats.amendment_ratio * 100).toFixed(1)}%)`,
