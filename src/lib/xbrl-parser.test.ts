@@ -16,7 +16,9 @@ describe("classifyRole", () => {
     ["D310005", "IS", "separate"],
     ["DX320000", "IS", "consolidated"], // 신한지주
     ["DB220000", "BS", "consolidated"], // 기업은행
-    ["DS610005", "CF", "separate"], // 미래에셋증권
+    ["D520000", "CF", "consolidated"], // 삼성전자: 영업활동 현금흐름이 여기 있다
+    ["DS520005", "CF", "separate"], // 미래에셋증권
+    ["DI610000", "SE", "consolidated"], // 삼성생명: 자본변동표
     ["DI320000", "IS", "consolidated"], // 삼성생명
     ["D431410", "CI", "consolidated"], // SK하이닉스
     ["D431415", "CI", "separate"],
@@ -87,7 +89,7 @@ describe("buildStatementsFull", () => {
       ),
     );
     expect(st).toMatchObject({ validations: [], validation_count: 2 });
-    expect(renderMarkdown(st)).toContain("합계 2건 모두 일치");
+    expect(renderMarkdown(st)).toContain("합계 2건 대조");
   });
 
   it("틀린 합계는 그대로 알린다", () => {

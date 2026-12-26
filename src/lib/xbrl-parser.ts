@@ -12,7 +12,7 @@
  *   - 단위: 원화(KRW) 그대로. decimals 는 표시 지침이라 별도 스케일 변환 없음.
  *
  * DART role 코드:
- *   D210=BS, D310=IS, D410=CI, D520=SE(자본변동), D610=CF.
+ *   D210=BS, D310=IS, D410=CI, D520=CF, D610=SE(자본변동).
  *   손익과 포괄손익을 한 표로 낸 회사는 D310 없이 D431·D432 만 있다.
  *   마지막 자리 0=연결, 5=별도. D8xxxxx 는 주석/공시.
  */
@@ -387,10 +387,10 @@ export function parseLabels(xml: string): Map<string, string> {
 // DART role URI 패턴: role-D{업종}{major}{4digits}{연결여부}
 //   일반: role-D210000   금융지주·카드: role-DX220000   은행: role-DB220000
 //   증권: role-DS220000  보험: role-DI220000            단일 포괄손익: role-D431410
-// major: 2=BS, 3=IS, 4=CI, 5=SE, 6=CF. 마지막 자리: 0=consolidated, 5=separate.
+// major: 2=BS, 3=IS, 4=CI, 5=CF, 6=SE. 마지막 자리: 0=consolidated, 5=separate.
 const ROLE_RE = /role-D[A-Z]*(\d)\d{4}([05])(?!\d)/;
 
-/** role URI → {statementType, fs_div}. 주석(D8xx)·자본변동(D52)은 제외 시 null 반환됨. */
+/** role URI → {statementType, fs_div}. 주석(D8xx)은 statementType 이 null 이다. */
 export function classifyRole(roleUri: string): RoleInfo {
   const m = ROLE_RE.exec(roleUri);
   if (!m) return { roleUri, statementType: null, fs_div: null };
@@ -399,8 +399,8 @@ export function classifyRole(roleUri: string): RoleInfo {
     major === "2" ? "BS" :
     major === "3" ? "IS" :
     major === "4" ? "CI" :
-    major === "5" ? "SE" :
-    major === "6" ? "CF" : null;
+    major === "5" ? "CF" :
+    major === "6" ? "SE" : null;
   const fs_div: RoleInfo["fs_div"] = last === "0" ? "consolidated" : "separate";
   return { roleUri, statementType, fs_div };
 }
@@ -795,7 +795,7 @@ function renderTable(title: string, table: StatementTable, periods: Statements["
 
 function renderValidations(vs: CalcViolation[], checked: number): string {
   if (checked === 0) return "## 계산 검증\n\n대조할 수 있는 합계가 없습니다 (calculation linkbase 기준).";
-  if (vs.length === 0) return `## 계산 검증\n\n✅ 합계 ${checked}건 모두 일치 (calculation linkbase 기준).`;
+  if (vs.length === 0) return `## 계산 검증\n\n✅ 합계 ${checked}건 대조, 0.1%·5원을 넘는 차이 없음 (공시 전체의 calculation linkbase 기준).`;
   const lines: string[] = ["## 계산 검증", "", `⚠️ ${vs.length}건 불일치 (0.1% 또는 5원 초과).`, ""];
   lines.push("| 계정 | 기간 | 기재값 | 합산기대값 | 차이 | 비율 |");
   lines.push("| --- | --- | ---: | ---: | ---: | ---: |");
