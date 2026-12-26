@@ -115,6 +115,72 @@ describe("감사정보 당기 선별", () => {
     }
   });
 
+  it.each([
+    ["2024년(제21기)", "2023년(제20기)"],
+    ["2024년도 (제21기)", "2023년도 (제20기)"],
+    ["제 18기(2024년)", "제 17기(2023년)"],
+    ["제7기 (2024)", "제6기 (2023)"],
+    ["FY2024 (당기)", "FY2023 (전기)"],
+    ["제07기 (당기)", "제06기 (전기)"],
+    ["제7(당)기", "제6(전)기"],
+    ["제27(당) 기", "제26(전) 기"],
+    ["제4(당기)", "제3(전기)"],
+    ["제46기(당분기)", "제45기(전기)"],
+    ["제22기 (당분기말)", "제21기 (전기)"],
+    ["제56기(당기) (2024.1.1~2024.12.31)", "제55기(전기) (2023.1.1~2023.12.31)"],
+    ["제××기 (당기)", "제23기 (전기)"],
+    ["제02기 (당기)", "제01기 (설립일)"],
+    ["제32기(당기)", "제31기(당기)"],
+    ["제20기(당기", "제19기(전기)"],
+    ["제69기 당기)", "제68기(전기)"],
+    ["제24기(당기말)", "제23기(전기)"],
+    ["제1기(당기)", "제1기(설립시점)"],
+    ["제39기(2024년) 연간 제39기(2024년) 3분기", "제38기(2023년) 연간 제38기(2023년) 3분기"],
+    ["제30기 연간", "제29기 연간"],
+    ["제17기(당기) 제17기(당반기)", "제16기(전기) 제16기(전반기)"],
+    ["제62기 연간 제62기 3분기 제62기 반기", "제61기 연간 제61기 3분기 제61기 반기"],
+    ["2024년", "2024년 상반기"],
+  ])("실제 응답의 표기 %s 를 당기로, %s 를 지난 기로 읽는다", async (now, before) => {
+    for (const items of [[row(now, "가"), row(before, "나", "한정")], [row(before, "나", "한정"), row(now, "가")]]) {
+      expect(await current(items)).toMatchObject({
+        score: 0, audit_incomplete: false, audit_timeline: [{ auditor: "가", opinion: "적정의견", message: null }],
+      });
+    }
+  });
+
+  it("같은 기수가 당기와 전기에 모두 나오면 두 회사의 표가 섞인 것이라 고르지 않는다", async () => {
+    const r = await current([row("제4기(당기)", "가"), row("제5기(당기)", "나"), row("제3기(전기)", "가"), row("제4기(전기)", "가")]);
+    expect(r).toMatchObject({ audit_incomplete: true, audit_timeline: [{ auditor: null, message: "당기 감사정보 미확인" }] });
+  });
+
+  it("연결재무제표가 없는 회사의 빈 당기 행은 의견이 빠진 것으로 보지 않는다", async () => {
+    for (const none of ["-", "해당사항 없음"]) {
+      const r = await current([row("제20기 (당기)", "가"), row("제20기 (당기)", none, "", none), row("제19기 (전기)", "나")]);
+      expect(r).toMatchObject({ audit_incomplete: false, audit_timeline: [{ auditor: "가", opinion: "적정의견", message: null }] });
+    }
+    // 당기가 모두 비었으면 지난 기의 감사인으로 채우지 않는다
+    const empty = await current([row("제20기 (당기)", "-", "-"), row("제19기", "나")]);
+    expect(empty).toMatchObject({ audit_incomplete: true, audit_timeline: [{ auditor: null, message: "당기 감사정보 미확인" }] });
+  });
+
+  it("적정을 다르게 적은 의견도 읽고, 뜻을 알 수 없는 의견은 원문을 함께 알린다", async () => {
+    for (const opinion of ["적정(공정)", "적정 (감사의견)", "적정(별도, 연결)", "별도 : 적정 연결 : 적정",
+      "별도재무제표 :적정 연결재무제표 :적정", "적정 예외사항 없음 예외사항 없음"]) {
+      expect(await current([row("제10기(당기)", "가", opinion)])).toMatchObject({ audit_incomplete: false, audit_timeline: [{ opinion }] });
+    }
+    expect(await current([row("제10기(당기)", "가", "별도 : 적정 연결 : 한정")])).toMatchObject({ score: 40 });
+    expect(await current([row("제10기(당기)", "가", "감사받지 않은 재무제표")])).toMatchObject({
+      audit_incomplete: true, audit_timeline: [{ opinion: null, message: "당기 감사의견 미확인: 감사받지 않은 재무제표" }],
+    });
+  });
+
+  it("강조사항이 없다는 여러 표기는 강조사항으로 싣지 않는다", async () => {
+    for (const none of ["특이사항 없음", "해당없음", "해당사항 없음.", "- 해당사항 없음", '"해당사항 없음"', "강조사항 없음"]) {
+      expect((await current([row("제10기(당기)", "가", "적정", none)])).audit_timeline[0].emphasis).toBeNull();
+    }
+    expect((await current([row("제10기(당기)", "가", "적정", "계속기업 불확실성")])).audit_timeline[0].emphasis).toBe("계속기업 불확실성");
+  });
+
   it("명시한 당기를 우선하고 표시가 없으면 가장 큰 기수나 요청 연도를 쓴다", async () => {
     const r = await run({
       2022: [row("제10기", "나", "한정"), row("제9기 당기", "가")],
@@ -180,7 +246,6 @@ describe("감사정보 당기 선별", () => {
   it.each([
     ["제9기(전기)", "제8기(전전기)"],
     ["제9기(전기)", "제9기"],
-    ["제10기 당기", "제9기(당기)"],
     ["2024년", "제10기"],
     ["2024년(당기)", "제2024기"],
     ["당기", "제10기"],
@@ -236,11 +301,20 @@ it("완전히 빈 행이 앞뒤에 있어도 확인한 당기 비적정 의견�
   }
 });
 
-it("감사인 이름이 상충하면 연속 교체로 세지 않고 의견은 별도로 확인한다", async () => {
+it("되풀이해 적거나 오타가 난 감사인 이름은 같은 감사인으로 본다", async () => {
+  const r = await run({
+    2023: [row("제38기(당기)", "삼일회계법인 삼일회계법인 삼일회계법인")],
+    2024: [row("제39기(당기)", "삼일회계법인"), row("제39기(당기)", "삼일회게법인")],
+  });
+  expect(r.stats).toMatchObject({ auditor_changes: 0, unique_auditors: ["삼일회계법인"] });
+});
+
+it("감사인 이름이 상충한 해는 미확인으로 두고, 앞뒤 해의 감사인이 다르면 교체 한 번으로 집계한다", async () => {
   const auditors = [row("제10기", "가"), row("제10기", "나", "한정")];
   for (const rows of [auditors, [...auditors].reverse()]) {
     const r = await run({ 2022: [row("제9기", "가")], 2023: rows, 2024: [row("제11기", "다")] });
-    expect(r).toMatchObject({ score: 40, audit_incomplete: true, stats: { auditor_changes: 0 } });
+    expect(r).toMatchObject({ score: 50, audit_incomplete: true, stats: { auditor_changes: 1 } });
+    expect(r.summary_text).toContain("가 → 미확인 → 다");
     expect(r.audit_timeline[1]).toMatchObject({ auditor: null, opinion: "한정", message: expect.stringContaining("감사인") });
   }
 });

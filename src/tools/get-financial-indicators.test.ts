@@ -120,7 +120,8 @@ it("DART 가 값 없이 보낸 지표는 빈칸으로 남기고 조회가 불완
     expect(r.pivot[1]).toMatchObject({ idx_nm: "세전계속사업이익률", stlm_dt: "2024-12-31", values: { [a]: null } });
     expect(r.markdown).toContain("| 세전계속사업이익률 | - |");
   }
-  expect(await run([bare])).toMatchObject({ statuses: [{ outcome: "no_data", excluded_count: 0 }] });
+  // 활동성지표처럼 한 분류가 통째로 비는 회사도 있다
+  expect(await run([bare])).toMatchObject({ incomplete: false, warnings: [], statuses: [{ outcome: "no_value", excluded_count: 0 }] });
   // 뒤에 값이 오면 그 값을 쓴다
   expect((await run([{ ...bare }, { ...bare, idx_val: "3" }])).pivot[0].values).toEqual({ [a]: "3" });
 });

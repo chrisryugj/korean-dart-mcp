@@ -213,16 +213,16 @@ function collectCategory(
   const outcome = failure !== null ? "request_error" : inconsistent ? "invalid_response" : status === "013" ? "no_data"
     : !status ? "invalid_response" : status !== "000" ? "api_error"
     : !Array.isArray(raw.list) && !isRow(raw.list) ? "invalid_response"
-    : !rows.length ? "empty" : !count ? excluded || conflicts ? "unusable" : "no_data"
+    : !rows.length ? "empty" : !count ? excluded || conflicts ? "unusable" : blanks && !gaps && !unverified ? "no_value" : "no_data"
     : excluded || conflicts || gaps || unverified || mixedBasis || mixedDates ? "partial" : "ok";
   const message = {
     request_error: "조회 요청에 실패했습니다." + (failure ?? ""), no_data: "제공된 자료가 없습니다.",
     invalid_response: "응답 형식이 올바르지 않습니다.", api_error: "DART가 오류를 반환했습니다. " + statusCause(status),
     empty: "정상 응답 코드이지만 목록이 비었습니다.", unusable: "검증 가능한 값이 없습니다.",
-    partial: "일부 지표만 확인했습니다.", ok: "정상 조회했습니다.",
+    partial: "일부 지표만 확인했습니다.", ok: "정상 조회했습니다.", no_value: "DART가 이 분류의 값을 모두 비워 보냈습니다.",
   }[outcome];
   const warnings: string[] = [];
-  if (outcome !== "ok") warnings.push(`${label} ${message}`);
+  if (outcome !== "ok" && outcome !== "no_value") warnings.push(`${label} ${message}`);
   if (excluded) warnings.push(`${label} 요청 불일치·식별값 누락·날짜 또는 지표값 오류로 ${excluded}행을 제외했습니다.`);
   if (unverified) warnings.push(`${label} ${unverified}행에서 ${[...missingFields].join(", ")} 누락으로 일부 항목을 검증하지 못했습니다.`);
   if (conflicts) warnings.push(`${label} 중복 값·명칭·결산일·재무제표 기준·통화가 충돌한 ${conflicts}칸을 제외했습니다.`);
@@ -327,7 +327,7 @@ export const getFinancialIndicatorsTool = defineTool({
       return summary;
     });
     const pivot = results.flatMap((r) => r.pivot);
-    const incomplete = statuses.some((s) => s.outcome !== "ok");
+    const incomplete = statuses.some((s) => s.outcome !== "ok" && s.outcome !== "no_value");
     const note = pivot.length ? undefined : statuses.every((s) => s.outcome === "no_data")
       ? "조회된 지표 없음. 회사 코드·사업연도·보고서 종류와 제공 기간을 확인하세요."
       : "확인 가능한 지표가 없습니다. 분류별 조회 상태와 제외 사유를 확인하세요.";

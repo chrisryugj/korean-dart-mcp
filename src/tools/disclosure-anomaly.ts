@@ -69,11 +69,11 @@ function defaultRange(args: { start?: string; end?: string }): { bgn_de: string;
   return { bgn_de: bgn, end_de: end };
 }
 
-/** 값이 없으면 "-" 나 "해당사항 없음" 이 온다. */
+/** 값이 없으면 "-", "해당사항 없음", "특이사항 없음." 처럼 온다. */
 function auditText(s: unknown): string | null {
   if (typeof s !== "string") return null;
   const text = s.replace(/\s+/g, " ").trim();
-  return /^(-|(해당사항)?없음)?$/.test(compact(text)) ? null : text;
+  return /^((해당|(해당|특이|특기|지적|강조)사항)?없음)?$/.test(compact(text).replace(/^["'-]+|["'.]+$/g, "")) ? null : text;
 }
 
 /** "삼일\n회계법인", "적 정" 처럼 낱말 안에도 공백이 섞여 온다. */
@@ -91,6 +91,27 @@ export function isNonCleanOpinion(opinion: string | null): boolean {
   return /[부비]적정|한정|거절|adverse|disclaimer|(?<!un)qualified/i.test(compact(opinion));
 }
 
+/** "적정의견" 말고도 "적정(공정)", "별도 : 적정 연결 : 적정" 처럼 적는다. 다른 말이 남으면 적정으로 보지 않는다. */
+function isCleanOpinion(opinion: string): boolean {
+  const text = compact(opinion);
+  const rest = text.replace(/적정|unqualified|unmodified|opinion|감사|의견|공정|별도|연결|재무제표|예외사항없음|[(),:·/]/gi, "");
+  return /적정|unqualified|unmodified/i.test(text) && !isNonCleanOpinion(text) && !rest;
+}
+
+/** 회사마다 다르게 적는 기수를 "제7기(당기)" 꼴로 맞춘다. */
+function termLabel(term: string): string {
+  return compact(term).replace(/（/g, "(").replace(/）/g, ")")
+    .replace(/\([^()]*$/, "$&)") // 제20기(당기
+    .replace(/^([^()]*)\)$/, "$1") // 제69기 당기)
+    .replace(/\([^()]*~[^()]*\)$/, "") // 제56기(당기) (2022.1.1~2022.12.31)
+    .replace(/^FY(?=\d{4})/i, "") // FY2024 (당기)
+    .replace(/^(제?\d+기(?:\(\d{4}년\))?)(연간|\((?:당|전+)기\))\1.*$/, "$1$2") // 제17기(당기) 제17기(당반기): 한 칸에 분기·반기도 적은 것
+    .replace(/연간$/, "") // 제30기 연간
+    .replace(/당(?:분기말?|기말)/, "당기") // 사업보고서의 당기 칸을 분기 서식 이름으로 적은 것
+    .replace(/^(제?\d+)(?:기\((당|전+)\)|\((당|전+)\)기|\((당|전+)기\))$/, "$1기($2$3$4기)") // 제7(당)기, 제4(당기)
+    .replace(/(^|\(|제)0+(?=[1-9]\d*기)/, "$1"); // 제07기
+}
+
 /** 당기 표시를 우선하고, 표시가 없는 연결·별도도 같은 기수일 때만 합친다. */
 function currentAuditRows(items: AuditItem[], year: number, corpCode: string): {
   rows: AuditItem[];
@@ -101,9 +122,9 @@ function currentAuditRows(items: AuditItem[], year: number, corpCode: string): {
 
   type Period = number | "연도" | "당기";
   const groups = new Map<Period, AuditItem[]>();
-  let marked: Period | undefined;
+  const marks = new Set<Period>();
+  const priors = new Set<number>();
   let latest = 0;
-  let previous = 0;
   for (const item of items) {
     if (!item || typeof item !== "object") return unknown;
     if (item.corp_code !== undefined && item.corp_code !== corpCode) continue;
@@ -113,11 +134,16 @@ function currentAuditRows(items: AuditItem[], year: number, corpCode: string): {
       (v) => v == null || (typeof v === "string" && auditText(v) === null))) continue;
     if (typeof item.bsns_year !== "string") return unknown;
 
-    const label = compact(item.bsns_year).replace(/（/g, "(").replace(/）/g, ")");
+    // "2024년(제21기)" 와 "제18기(2024년)" 은 연도로 당기인지 가리고 기수로 묶는다.
+    let label = termLabel(item.bsns_year);
+    const dated = label.match(/^(\d{4})(?:년도?)?\((제?\d+기)\)$/) ?? label.match(/^(?=.*\((\d{4})(?:년도?)?\)$)(제?\d+기)/);
+    if (dated && Number(dated[1]) > year) continue;
+    if (/[분반]기|설립/.test(label)) continue; // "2022년 상반기" 검토 의견과 "제1기 (설립시점)" 은 당기의 감사의견이 아니다
+    if (dated) label = dated[2] + (Number(dated[1]) === year ? "(당기)" : "(전기)");
     if (/전기|전년/.test(label)) {
       if (label.includes("당기")) return unknown;
       const prior = label.match(/제?([1-9]\d{0,3})기/);
-      if (prior) previous = Math.max(previous, Number(prior[1]));
+      if (prior) priors.add(Number(prior[1]));
       continue;
     }
     const rest = label.replace(/^(?:\(당기\)|당기)|(?:\(당기\)|당기)$/, "");
@@ -135,24 +161,29 @@ function currentAuditRows(items: AuditItem[], year: number, corpCode: string): {
         continue;
       }
       key = "연도";
-    } else if (current && !term) {
-      key = "당기";
+    } else if (current && !/\d/.test(term)) {
+      key = "당기"; // 기수를 적지 않았거나 "제××기" 로 남긴 것
     } else {
       return unknown;
     }
-    if (current) {
-      if (marked !== undefined && marked !== key) return unknown;
-      marked = key;
-    }
+    if (current) marks.add(key);
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key)!.push(item);
   }
 
+  // 전기까지 "당기" 로 적은 회사가 있다. 가장 큰 기수가 당기이고, 다음 해 보고서와 대조한 9건이 모두 그랬다.
+  // 같은 기수가 당기와 전기에 모두 있으면 합병 전후 두 회사의 표가 섞인 것이라 고르지 않는다.
+  const terms = [...marks].filter((key) => typeof key === "number");
+  if (marks.size > 1 && (terms.length < marks.size || terms.some((key) => priors.has(key)))) return unknown;
+  const marked = marks.size > 1 ? Math.max(...terms) : [...marks][0];
+
   // 연도나 "당기"만 적힌 행에서 몇 기인지 역산할 수 없다.
   if (groups.size > 1 && (groups.has("연도") || groups.has("당기"))) return unknown;
-  if (marked === undefined && latest && latest <= previous) return unknown;
-  const rows = groups.get(marked ?? (groups.has("연도") ? "연도" : latest));
-  if (!rows) return unknown;
+  if (marked === undefined && latest && latest <= Math.max(0, ...priors)) return unknown;
+  // 연결재무제표가 없는 회사는 당기 행 하나가 "-" 로만 온다.
+  const rows = groups.get(marked ?? (groups.has("연도") ? "연도" : latest))?.filter((item) =>
+    [item.adtor, item.adt_opinion, item.emphs_matter].some((v) => auditText(v) !== null));
+  if (!rows?.length) return unknown;
 
   // 접수번호의 크기나 행 순서로 정정 전후의 유효본을 추측하지 않는다.
   const receipts = new Set(rows.map((item) => item.rcept_no));
@@ -246,26 +277,28 @@ export const disclosureAnomalyTool = defineTool({
         : { rows: [], message: r.status === "013" ? "감사정보 없음" : "감사정보 조회 실패" + r.cause };
       const values = (key: "adtor" | "adt_opinion" | "emphs_matter") =>
         current.map((i) => auditText(i[key])).filter((v): v is string => v !== null);
-      const names = [...new Set(values("adtor").map(compact))];
+      // "삼일회계법인 삼일회계법인" 처럼 분기마다 되풀이해 적거나 "회게법인" 으로 잘못 적은 이름을 하나로 본다.
+      const names = [...new Set(values("adtor").map((v) => compact(v).replace(/회게법인/g, "회계법인").replace(/^(.+?)\1+$/, "$1")))];
       const opinions = values("adt_opinion");
-      const incomplete = opinions.length !== current.length || opinions.some((v) =>
-        !isNonCleanOpinion(v) && !/^(?:적정(?:의견)?|(?:unqualified|unmodified)(?:opinion)?)$/i.test(compact(v)));
+      const unread = opinions.find((v) => !isNonCleanOpinion(v) && !isCleanOpinion(v));
+      const incomplete = opinions.length !== current.length || unread !== undefined;
       return {
         year: r.year,
         auditor: names.length === 1 ? names[0] : null,
         opinion: opinions.find(isNonCleanOpinion) ?? (incomplete ? null : opinions[0] ?? null),
         emphasis: values("emphs_matter")[0] ?? null,
         status: r.status ?? null,
-        message: message ?? (names.length > 1 ? "당기 감사인 상충" : incomplete ? "당기 감사의견 미확인"
+        message: message ?? (names.length > 1 ? "당기 감사인 상충" : incomplete ? "당기 감사의견 미확인" + (unread ? `: ${unread.slice(0, 80)}` : "")
           : !names.length ? "당기 감사인 미확인" : null),
       };
     });
 
-    // 미확인 연도 양쪽의 감사인을 연속된 교체로 세지 않는다.
+    // 가운데 해를 확인하지 못해도 앞뒤 감사인이 다르면 적어도 한 번은 바뀌었다.
     const auditors = auditTimeline.map((a) => a.auditor);
     const uniqueAuditors = Array.from(new Set(auditors.filter((x): x is string => x !== null)));
     const auditorPath = auditors.filter((name, i) => name !== auditors[i - 1]);
-    const auditor_changes = auditorPath.filter((name, i) => name && auditorPath[i - 1]).length;
+    const known = auditors.filter((name) => name !== null);
+    const auditor_changes = known.filter((name, i) => i > 0 && name !== known[i - 1]).length;
 
     const nonCleanOpinions = auditTimeline.filter((a) => isNonCleanOpinion(a.opinion));
 
