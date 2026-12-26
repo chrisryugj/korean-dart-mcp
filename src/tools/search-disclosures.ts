@@ -329,8 +329,7 @@ export const searchDisclosuresTool = defineTool({
     let collected: ListItem[] = [];
     let totalPages = 0;
     let truncated = false;
-    // 최신 구간부터 모아야 목록이 최신순이 되고, limit 이 오래된 쪽을 자른다.
-    for (const chunk of chunks.reverse()) {
+    for (const chunk of chunks) {
       const { items, totalPages: tp, truncated: cut } = await fetchAllPages(
         ctx.client,
         { ...baseParams, bgn_de: chunk.bgn, end_de: chunk.end },
@@ -341,9 +340,13 @@ export const searchDisclosuresTool = defineTool({
       truncated ||= cut;
     }
 
+    // DART 는 한 응답 안에서도 [첨부추가] 를 앞에 두는 등 날짜순이 아닐 때가 있다.
+    // 최신순으로 맞춰야 limit 이 오래된 쪽을 자른다.
+    collected.sort((a, b) => b.rcept_dt.localeCompare(a.rcept_dt));
+
     // 정정 제외는 preset 의 기본값이다. all_pages 는 기간 전체를 돌려준다.
     const includeCorrections =
-      !preset || args.include_corrections || args.preset === "correction_all";
+      !preset || args.include_corrections || args.final_only || args.preset === "correction_all";
 
     const filtered = collected.filter((item) => {
       if (!includeCorrections && /\[(기재정정|첨부정정|첨부추가)\]/.test(item.report_nm)) {
@@ -363,7 +366,7 @@ export const searchDisclosuresTool = defineTool({
       include_corrections: includeCorrections,
       chunks: chunks.length > 1 ? chunks.length : undefined,
       pages_fetched: totalPages,
-      truncated,
+      truncated: truncated || limited.length < filtered.length,
       total_fetched: collected.length,
       matched: filtered.length,
       returned: limited.length,
