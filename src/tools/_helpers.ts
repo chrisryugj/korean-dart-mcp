@@ -50,6 +50,17 @@ export function resolveCorp(resolver: CorpCodeResolver, input: string): CorpReco
   return record;
 }
 
+/** 상태와 함께 반환되거나 하위 행에 섞인 오류 표시를 판별한다. 원격 오류 본문은 돌려주지 않는다. */
+export function hasDartError(data: Record<string, unknown>, expected = "000"): boolean {
+  if (data.success === false || (data.status !== undefined && data.status !== expected)) return true;
+  return ["error", "error_code", "err_code", "errorCode", "error_message", "error_msg", "err_msg", "errorMessage"]
+    .some((key) => {
+      const value = data[key];
+      if (value == null || value === false || value === 0) return false;
+      return typeof value !== "string" || !["", "-", "0", "000"].includes(value.trim());
+    });
+}
+
 /** OpenDART 는 YYYYMMDD 포맷만 허용. */
 export function normalizeDate(input: string): string {
   const digits = input.replace(/\D/g, "");
