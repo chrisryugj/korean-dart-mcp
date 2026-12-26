@@ -70,11 +70,14 @@ export const downloadDocumentTool = defineTool({
       return dartXmlToMarkdown(xml);
     };
 
+    const rendered = docs.map((d) => ({ name: d.name, text: render(d.xml) }));
     // 엔트리가 하나뿐인 흔한 경우엔 머리글을 붙이지 않는다 (기존 출력 그대로).
     const content =
-      docs.length === 1
-        ? render(docs[0].xml)
-        : docs.map((d) => `<!-- ${d.name} -->\n${render(d.xml)}`).join("\n\n");
+      rendered.length === 1
+        ? rendered[0].text
+        : rendered.map((d) => `<!-- ${d.name} -->\n${d.text}`).join("\n\n");
+    // 변환하지 못한 파일을 내용이 없는 공시처럼 돌려주지 않는다.
+    const empty = rendered.filter((d) => !d.text).map((d) => d.name);
 
     const rawCharCount = docs.reduce((n, d) => n + d.xml.length, 0);
     const truncated = content.length > args.truncate_at;
@@ -87,6 +90,9 @@ export const downloadDocumentTool = defineTool({
       raw_char_count: rawCharCount,
       char_count: content.length,
       truncated,
+      ...(empty.length
+        ? { warning: `내용을 변환하지 못한 파일: ${empty.join(", ")}. format="text" 로 받아 보세요.` }
+        : {}),
       content: truncated ? content.slice(0, args.truncate_at) : content,
     };
   },

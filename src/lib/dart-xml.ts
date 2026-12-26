@@ -50,22 +50,12 @@ const SECTION_DEPTH: Record<string, number> = {
 };
 
 export function dartXmlToMarkdown(xml: string): string {
-  // DART XML 은 일부 엔트리에 한글 태그(`<이사ㆍ감사>`) 가 텍스트가 아닌 마크업으로
-  // 들어가 있어 xmldom 의 well-formedness 검사가 ParseError 로 fatal-throw 한다.
-  // xmldom errorHandler 옵션은 warning/error 만 silence 가능하고 fatalError 는 throw 됨.
-  // → 비-ASCII 로 시작하는 태그는 모두 entity escape 해서 텍스트로 강등시킨다.
-  const sanitized = sanitizeNonAsciiTags(decodeHtmlEntities(xml));
-  const silentHandler = () => {};
+  const sanitized = normalizeMarkup(decodeHtmlEntities(xml));
   let doc: any;
   try {
-    doc = new DOMParser({ errorHandler: silentHandler }).parseFromString(sanitized, "text/xml") as any;
+    doc = new DOMParser({ onError: () => {} }).parseFromString(sanitized, "text/xml");
   } catch {
-    // 그래도 실패 시 text/html 모드 (xmldom 이 더 관대)
-    try {
-      doc = new DOMParser({ errorHandler: silentHandler }).parseFromString(sanitized, "text/html") as any;
-    } catch {
-      return "";
-    }
+    return ""; // 부르는 쪽이 원문 길이와 견줘 알린다 (download_document 의 warning)
   }
   const root = doc?.documentElement;
   if (!root) return "";
@@ -84,15 +74,25 @@ function decodeHtmlEntities(xml: string): string {
 }
 
 /**
- * `<한글태그>...</한글태그>` 같은 비-ASCII 태그를 entity escape 해서 텍스트로 만든다.
- * XML 표준 NameStartChar 는 유니코드를 허용하지만 DART 의 한글 태그는 닫는 태그가
- * 누락된 경우가 있어 well-formedness 가 깨진다.
+ * XML 해석기가 문서 전체를 포기하게 만드는 DART 원문의 두 가지 모양을 정리한다.
+ *
+ * 1. 글자로 쓰인 `<`: 게임 이름 `<BGMI>`, `<60k €)부문`, `<이사ㆍ감사>`. DART 는 `<COL></COL>` 처럼 빈 태그도
+ *    따로 닫으므로, 문서 안에 닫는 태그가 있는 이름만 태그로 보고 나머지는 글로 바꾼다.
+ * 2. 짝이 어긋난 따옴표: 영문 라벨이 `ENG="Other receivables and others""` 처럼 온다.
+ *    변환에 쓰는 속성은 병합 칸뿐이라 COLSPAN·ROWSPAN 만 남긴다.
  */
-function sanitizeNonAsciiTags(xml: string): string {
-  // 1. CDATA 섹션은 보호 (변환 대상 아님)
-  // 2. `<` 다음 첫 문자가 ASCII letter / `?` / `!` / `/` 가 아니면 entity escape
-  return xml.replace(/<\/?[^\x00-\x7F][^<>]*>/g, (m) =>
-    m.replace(/</g, "&lt;").replace(/>/g, "&gt;"),
+function normalizeMarkup(xml: string): string {
+  const names = new Set(Array.from(xml.matchAll(/<\/([A-Za-z][\w-]*)\s*>/g), (m) => m[1]));
+  // 온전한 속성값(`="…"`) 안에 든 `<` 와 `>` 는 태그의 끝으로 보지 않는다.
+  return xml.replace(
+    /<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<(?![!?])(?:(\/?)([A-Za-z][\w-]*)((?:="[^"]*"(?=[\s/>])|[^<>=]|=(?!"[^"]*"[\s/>]))*)>)?/g,
+    (whole, slash = "", name, attrs = "") => {
+      if (whole.startsWith("<!")) return whole; // 주석과 CDATA
+      const selfClosing = attrs.endsWith("/") ? "/" : "";
+      if (!name || !(names.has(name) || selfClosing)) return "&lt;" + whole.slice(1);
+      const spans = slash ? "" : (attrs.match(/\s(?:COL|ROW)SPAN="\d+"/gi) ?? []).join("");
+      return `<${slash}${name}${spans}${selfClosing}>`;
+    },
   );
 }
 
