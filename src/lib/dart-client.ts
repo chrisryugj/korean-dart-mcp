@@ -30,11 +30,10 @@ export class DartClient {
     params: Record<string, string | number | undefined> = {},
   ): Promise<T> {
     const url = this.buildUrl(path, params);
-    const res = await this.fetch(url);
-    if (!res.ok) {
-      throw new Error(`DART ${path} → HTTP ${res.status}`);
-    }
-    return (await res.json()) as T;
+    return this.fetch(url, async (res) => {
+      if (!res.ok) throw new Error(`DART ${path} → HTTP ${res.status}`);
+      return (await res.json()) as T;
+    });
   }
 
   /** ZIP 엔드포인트 호출 (corp_code 덤프, 원문 XML, XBRL 등).
@@ -44,12 +43,10 @@ export class DartClient {
     params: Record<string, string | number | undefined> = {},
   ): Promise<Buffer> {
     const url = this.buildUrl(path, params);
-    const res = await this.fetch(url);
-    if (!res.ok) {
-      throw new Error(`DART ${path} → HTTP ${res.status}`);
-    }
-    const ab = await res.arrayBuffer();
-    const buf = Buffer.from(ab);
+    const buf = await this.fetch(url, async (res) => {
+      if (!res.ok) throw new Error(`DART ${path} → HTTP ${res.status}`);
+      return Buffer.from(await res.arrayBuffer());
+    });
     // PK\x03\x04 (zip local file header) 또는 PK\x05\x06 (empty zip) 으로 시작해야 정상
     if (buf.length >= 2 && buf[0] === 0x50 && buf[1] === 0x4b) return buf;
     // JSON 에러 응답 감지
@@ -80,11 +77,15 @@ export class DartClient {
     return u.toString();
   }
 
-  private async fetch(url: string): Promise<Response> {
+  /** 본문을 다 읽을 때까지 timeout 을 유지한다. 헤더만 오고 본문이 멈추면 도구 호출이 끝나지 않는다. */
+  private async fetch<T>(url: string, read: (res: Response) => Promise<T>): Promise<T> {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), this.timeout);
     try {
-      return await fetch(url, { signal: ctrl.signal });
+      return await read(await fetch(url, { signal: ctrl.signal }));
+    } catch (err) {
+      if (ctrl.signal.aborted) throw new Error(`DART 응답 시간 초과 (${this.timeout / 1000}초)`);
+      throw err;
     } finally {
       clearTimeout(timer);
     }
