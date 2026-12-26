@@ -20,7 +20,7 @@ const Input = z.object({
   start: z
     .string()
     .optional()
-    .describe("기간 시작 (YYYY-MM-DD / YYYYMMDD). 미지정 시 최근 3년."),
+    .describe("기간 시작 (YYYY-MM-DD / YYYYMMDD). 미지정 시 제공되는 전부(최근 2년)."),
   end: z
     .string()
     .optional()
@@ -67,7 +67,7 @@ export const getMajorHoldingsTool = defineTool({
   name: "get_major_holdings",
   description:
     "지분공시 2종 합성 조회: 대량보유(5%룰) + 임원·주요주주 본인 소유. " +
-    "내부자·외부 대주주 지분 이력을 한 번에 스냅샷.",
+    "내부자·외부 대주주 지분 이력을 한 번에 스냅샷. DART 는 최근 2년치만 제공하므로, 그 전이 빈 것은 보고가 없다는 뜻이 아님.",
   input: Input,
   handler: async (ctx, args) => {
     const record = resolveCorp(ctx.resolver, args.corp);
