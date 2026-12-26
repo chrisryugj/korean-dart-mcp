@@ -103,7 +103,7 @@ const Input = z.object({
     .describe(
       "프리셋 22종: treasury_buy/sell/trust · cb/bw/eb_issue · rights_offering/bonus_issue/capital_reduction · merger/split/stock_exchange · business_transfer/acquisition · large_holding_5pct · annual_report/half_report/quarterly_report · audit_report · correction_all · insolvency · litigation. 지정 시 kind·키워드 자동 + 전량 페이지 병렬 수집.",
     ),
-  final_only: z.boolean().default(false).describe("최종보고서만 (정정공시 제외)"),
+  final_only: z.boolean().default(false).describe("최종보고서만 (정정된 공시는 마지막 정정본)"),
   include_corrections: z
     .boolean()
     .optional()
