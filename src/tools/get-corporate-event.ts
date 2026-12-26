@@ -136,12 +136,26 @@ async function fetchEvent(
   }
 }
 
-/** DART 응답 rcept_dt (접수일자) 을 YYYY-MM-DD 로 변환. YYYYMMDD / YYYY-MM-DD 모두 수용. */
-function pickEventDate(item: Record<string, string>): string {
-  const d = item.rcept_dt || item.ctrt_cnsdt || item.fd_dcsn_cnsdt || "";
-  const digits = d.replace(/\D/g, "");
-  const m = /^(\d{4})(\d{2})(\d{2})$/.exec(digits);
-  return m ? `${m[1]}-${m[2]}-${m[3]}` : d;
+/** "2024년 02월 14일" / YYYYMMDD / YYYY-MM-DD → YYYY-MM-DD. 날짜가 아니면 null. */
+function toIsoDate(text: string | undefined): string | null {
+  const m = /^(\d{4})(\d{2})(\d{2})$/.exec((text ?? "").replace(/\D/g, ""));
+  return m ? `${m[1]}-${m[2]}-${m[3]}` : null;
+}
+
+/**
+ * 사건 날짜. DS005 응답에는 rcept_dt 가 없으므로 결정일을 쓴다.
+ * 정정공시가 나오면 rcept_no 가 정정본 번호로 바뀐다. 2022년 결정을 2026년에 정정하면 2026… 으로
+ * 시작하므로, 접수번호 앞 8자리는 결정일이 없을 때만 쓴다(유상증자 등).
+ */
+export function pickEventDate(item: Record<string, string>): string {
+  return (
+    toIsoDate(item.bddd) ?? // 이사회결의일(결정일)
+    toIsoDate(item.fric_bddd) ?? // 유무상증자의 이사회결의일
+    toIsoDate(item.aq_dd) ?? // 자기주식 취득결정일
+    toIsoDate(item.dp_dd) ?? // 자기주식 처분결정일
+    toIsoDate(item.rcept_no?.slice(0, 8)) ??
+    ""
+  );
 }
 
 export const getCorporateEventTool = defineTool({
@@ -150,6 +164,7 @@ export const getCorporateEventTool = defineTool({
     "DS005 주요사항보고서 36종 이벤트 조회. " +
     "mode='single' 은 단일 event_type 상세, " +
     "mode='timeline' 은 자본 관련 이벤트(증자·감자·CB/BW/EB·자사주·합병분할·영업양수도 등)를 지정 기간 병렬 수집 후 날짜순 통합. " +
+    "timeline 의 date 는 결정일이며, 유상증자처럼 응답에 결정일이 없는 유형은 (마지막 정정본의) 접수일이다. " +
     "timeline 은 '최근 N년 자본 스트레스 내러티브' 를 한 번에 뽑기 위한 킬러 모드.",
   input: Input,
   handler: async (ctx, args) => {
