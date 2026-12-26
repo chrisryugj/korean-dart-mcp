@@ -106,8 +106,8 @@ const Input = z.object({
   final_only: z.boolean().default(false).describe("최종보고서만 (정정공시 제외)"),
   include_corrections: z
     .boolean()
-    .default(false)
-    .describe("정정공시 포함 (preset 모드 전용). correction_all 은 자동 true."),
+    .optional()
+    .describe("정정공시 포함 (배치 모드). 미지정 시 preset 은 제외, all_pages 는 포함. correction_all 과 final_only 는 항상 포함."),
   all_pages: z
     .boolean()
     .default(false)
@@ -346,7 +346,7 @@ export const searchDisclosuresTool = defineTool({
 
     // 정정 제외는 preset 의 기본값이다. all_pages 는 기간 전체를 돌려준다.
     const includeCorrections =
-      !preset || args.include_corrections || args.final_only || args.preset === "correction_all";
+      args.preset === "correction_all" || args.final_only || (args.include_corrections ?? !preset);
 
     const filtered = collected.filter((item) => {
       if (!includeCorrections && /\[(기재정정|첨부정정|첨부추가)\]/.test(item.report_nm)) {

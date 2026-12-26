@@ -48,6 +48,7 @@ it("all_pages 는 정정공시도 돌려주고, preset 은 기본으로 뺀다",
   const t = setup(() => ({ status: "000", total_page: 1, list: [filing("20240401", "[기재정정]사업보고서")] }));
   const period = { corp: "시험회사", begin: "20240101", end: "20240430" };
   expect(await t.run({ ...period, all_pages: true })).toMatchObject({ returned: 1, include_corrections: true });
+  expect(await t.run({ ...period, all_pages: true, include_corrections: false })).toMatchObject({ returned: 0 });
   expect(await t.run({ ...period, preset: "annual_report" })).toMatchObject({ returned: 0, include_corrections: false });
 });
 
