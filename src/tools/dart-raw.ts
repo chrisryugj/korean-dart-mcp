@@ -39,6 +39,10 @@ const KNOWN_OPS = new Set<string>([
   "estkRs", "bdRs", "stkdpRs", "mgRs", "extrRs", "dvRs",
 ]);
 
+const LIST_FILTERS = [
+  "corp_code", "bgn_de", "end_de", "pblntf_ty", "pblntf_detail_ty", "corp_cls", "last_reprt_at",
+];
+
 const Input = z.object({
   operation: z
     .string()
@@ -69,6 +73,14 @@ export const dartRawTool = defineTool({
   input: Input,
   handler: async (ctx, args) => {
     const warnings: string[] = [];
+    if (args.operation === "list") {
+      // 빈 문자열은 URL에서 빠진다. 공백만 보낸 경우도 필터 생략과 구분한다.
+      for (const key of LIST_FILTERS) {
+        if (args.params[key]?.trim() === "") {
+          throw new Error(`list의 ${key} 조건이 비었습니다. 값을 넣거나 조건을 생략하세요.`);
+        }
+      }
+    }
     // ⑤ op명 카탈로그 검증 (오타/미지 op 사전 경고, 단 신규 op 도 허용)
     if (!KNOWN_OPS.has(args.operation)) {
       warnings.push(
