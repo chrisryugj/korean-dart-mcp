@@ -134,3 +134,55 @@ describe("dartXmlToMarkdown — 기본 동작", () => {
     );
   });
 });
+
+describe("dartXmlToMarkdown 표 안의 값과 행 경계", () => {
+  const render = (body: string) => dartXmlToMarkdown(`<DOCUMENT><BODY>${body}</BODY></DOCUMENT>`);
+
+  it("금액 단위를 담은 표 제목을 바로 위에 남긴다", () => {
+    const md = render("<TABLE><CAPTION>단위 백만원</CAPTION><TR><TD>10</TD></TR></TABLE>");
+    expect(md).toBe("단위 백만원\n\n| 10 |\n| --- |");
+  });
+
+  it("문단별 금액은 분리하고 같은 문단 안에서 나뉜 부호와 숫자는 유지한다", () => {
+    const md = render(
+      "<TABLE><TR><TD><P>12</P><P>34</P></TD><TD><P><SPAN>-</SPAN><SPAN>1,000</SPAN></P></TD></TR></TABLE>",
+    );
+    expect(md).toContain("| 12 34 | -1,000 |");
+  });
+
+  it("중첩 표의 셀을 바깥 행과 중복하지 않고 구분한다", () => {
+    const md = render(
+      "<TABLE><TR><TD>금액<TABLE><TR><TD>12</TD><TD>34</TD></TR>" +
+        "<TR><TD>56</TD><TD>78</TD></TR></TABLE></TD><TD>100</TD></TR></TABLE>",
+    );
+    expect(md).toBe(
+      "| 금액 〔하위 표 1〕 | 100 |\n| --- | --- |\n\n〔하위 표 1〕\n\n| 12 | 34 |\n| --- | --- |\n| 56 | 78 |",
+    );
+  });
+
+  it.each([
+    { limit: "열 수", span: 10000, emptyRows: 0 },
+    { limit: "전체 칸 수", span: 4096, emptyRows: 248 },
+  ])("$limit 한도를 넘은 표도 셀 내용을 원문 순서대로 남긴다", ({ span, emptyRows }) => {
+    const md = render('<TABLE><CAPTION>단위 원</CAPTION><TR><TH COLSPAN="' + span + '">매출</TH></TR>' +
+      "<TR/>".repeat(emptyRows) + '<TR><TD>당기</TD><TE>-12,345</TE></TR></TABLE>');
+    expect(md).toBe("[표가 커서 텍스트로 표시합니다.]\n단위 원 매출 당기 -12,345");
+  });
+
+  it("한 행의 병합 폭은 누적하되 정상적인 넓은 표의 열은 유지한다", () => {
+    const row = '<TD COLSPAN="128">항목</TD>';
+    const md = render("<TABLE><TR>" + row + "<TE>120</TE></TR></TABLE>");
+    expect(md.split("\n")[0]).toBe("| 항목 |" + "  |".repeat(127) + " 120 |");
+    const wide = render("<TABLE><TR>" + row.repeat(33) + "<TE>120</TE></TR></TABLE>");
+    expect(wide).toBe("[표가 커서 텍스트로 표시합니다.]\n" + "항목 ".repeat(33) + "120");
+  });
+
+  it("빈 행도 위에서 병합한 행 수에 포함한다", () => {
+    const md = render('<TABLE><TR><TD ROWSPAN="2">당기</TD></TR><TR/><TR><TD>전기</TD></TR></TABLE>');
+    expect(md).toBe("| 당기 |\n| --- |\n| 전기 |");
+  });
+
+  it("본문의 CDATA와 주석을 구분한다", () => {
+    expect(render("<![CDATA[단위 백만원]]><!--비공개 주석-->")).toBe("단위 백만원");
+  });
+});

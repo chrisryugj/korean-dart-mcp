@@ -39,7 +39,7 @@ export const downloadDocumentTool = defineTool({
   name: "download_document",
   description:
     "공시서류 원문을 마크다운/원본XML/plain text 로 반환합니다. 기본값 markdown — DART 전용 XML 을 자체 파서로 heading·테이블 보존해 변환. " +
-    "대형 사업보고서는 수백 KB 이상이라 기본 10만 자에서 절단. " +
+    "기본 10만 자에서 잘립니다. files는 전체 XML 목록이고, file_coverage는 머리글과 구분자를 뺀 파일별 본문 길이(char_count), 반환 길이(returned_char_count), 포함 상태(status)를 표시합니다. " +
     "사업보고서·반기보고서·주요사항보고 등 모든 공시 원문에 사용.",
   input: Input,
   handler: async (_ctx, args) => {
@@ -56,46 +56,84 @@ export const downloadDocumentTool = defineTool({
         `원문 XML 을 찾지 못했습니다. 반환된 파일: ${files.map((f) => f.name).join(", ")}`,
       );
     }
-    // DART 원문은 EUC-KR 로 인코딩된 경우가 많음 → XML 선언에서 인코딩 감지
-    const docs = xmlFiles.map((f) => ({ name: f.name, xml: decodeXml(f.data) }));
-
     const render = (xml: string): string => {
       if (args.format === "raw") return xml;
-      if (args.format === "text") {
-        return normalizeMarkup(xml)
-          .replace(/<[^>]+>/g, " ")
-          .replace(/&lt;/g, "<")
-          .replace(/&gt;/g, ">")
-          .replace(/\s+/g, " ")
-          .trim();
-      }
+      if (args.format === "text") return xmlToText(xml);
       return dartXmlToMarkdown(xml);
     };
 
-    const rendered = docs.map((d) => ({ name: d.name, text: render(d.xml) }));
-    // 엔트리가 하나뿐인 흔한 경우엔 머리글을 붙이지 않는다 (기존 출력 그대로).
-    const content =
-      rendered.length === 1
-        ? rendered[0].text
-        : rendered.map((d) => `<!-- ${d.name} -->\n${d.text}`).join("\n\n");
-    // 변환하지 못한 파일을 내용이 없는 공시처럼 돌려주지 않는다.
-    const empty = rendered.filter((d) => !d.text).map((d) => d.name);
+    // 머리글과 구분자도 응답 길이 한도에는 포함하되 파일별 본문에는 세지 않는다.
+    const parts: string[] = [];
+    let charCount = 0;
+    const append = (part: string): number => {
+      let returned = Math.min(part.length, Math.max(0, args.truncate_at - charCount));
+      // 길이는 UTF-16 단위로 세되 서로게이트 쌍을 반으로 나누지 않는다. 다음 조각은 원래 위치를 쓴다.
+      if (returned > 0 && returned < part.length && /[\uD800-\uDBFF]/.test(part[returned - 1])
+          && /[\uDC00-\uDFFF]/.test(part[returned])) returned--;
+      if (returned) parts.push(part.slice(0, returned));
+      charCount += part.length;
+      return returned;
+    };
+    const recovered: string[] = [];
+    const undecoded: string[] = [];
+    const empty: string[] = [];
+    let rawCharCount = 0;
+    const fileCoverage = xmlFiles.map(({ name, data }, index) => {
+      if (index > 0) append("\n\n");
+      if (xmlFiles.length > 1) append(`<!-- ${name} -->\n`);
+      // 한 첨부의 인코딩이나 변환 오류가 뒤 파일의 본문과 절단 위치를 가리지 않게 한다.
+      let xml: string | undefined;
+      let text = "";
+      try {
+        xml = decodeXml(data, () => recovered.push(name));
+        rawCharCount += xml.length;
+        text = render(xml);
+      } catch {
+        // 아래에서 해독 실패와 본문 변환 실패를 구분해 원문을 노출하지 않고 알린다.
+      }
+      if (!text.trim()) {
+        (xml === undefined ? undecoded : empty).push(name);
+        text = "";
+      }
+      const returned = append(text);
+      const status = !text ? "conversion_failed"
+        : !returned ? "omitted"
+        : returned < text.length ? "partial"
+        : "full";
+      return { name, char_count: text.length, returned_char_count: returned, status };
+    });
 
-    const rawCharCount = docs.reduce((n, d) => n + d.xml.length, 0);
-    const truncated = content.length > args.truncate_at;
+    const warnings: string[] = [];
+    if (recovered.length) {
+      warnings.push("UTF-8 선언과 달라 CP949로 복원한 파일: " + recovered.join(", ") +
+        ". 한글 문서명과 원본 바이트 일치를 확인했습니다.");
+    }
+    if (undecoded.length) {
+      warnings.push("인코딩을 해석하지 못한 파일: " + undecoded.join(", ") +
+        ". raw_char_count는 해독한 파일만 집계했습니다.");
+    }
+    if (empty.length) {
+      warnings.push(`내용을 변환하지 못한 파일: ${empty.join(", ")}. format="text" 로 받아 보세요.`);
+    }
+    const omitted = fileCoverage.filter((f) => f.status === "omitted").length;
+    const partial = fileCoverage.filter((f) => f.status === "partial").length;
+    if (xmlFiles.length > 1 && (omitted || partial)) {
+      warnings.push(`길이 제한으로 본문 미포함 ${omitted}개, 일부 포함 ${partial}개입니다. file_coverage를 확인하세요.`);
+    }
+    const content = parts.join("");
     return {
       rcept_no: args.rcept_no,
       file: xmlFiles[0].name,
       files: xmlFiles.map((f) => f.name),
+      file_coverage: fileCoverage,
       format: args.format,
       size_bytes: xmlFiles.reduce((n, f) => n + f.data.length, 0),
       raw_char_count: rawCharCount,
-      char_count: content.length,
-      truncated,
-      ...(empty.length
-        ? { warning: `내용을 변환하지 못한 파일: ${empty.join(", ")}. format="text" 로 받아 보세요.` }
-        : {}),
-      content: truncated ? content.slice(0, args.truncate_at) : content,
+      char_count: charCount,
+      returned_char_count: content.length,
+      truncated: charCount > args.truncate_at,
+      ...(warnings.length ? { warning: warnings.join(" ") } : {}),
+      content,
     };
   },
 });
@@ -106,11 +144,89 @@ function extractZipEntries(buf: Buffer): Promise<ZipFile[]> {
   return safeUnzipToMemory(buf);
 }
 
-function decodeXml(buf: Buffer): string {
-  // XML 선언의 encoding 속성 확인 (첫 200바이트만)
-  const head = buf.subarray(0, Math.min(200, buf.length)).toString("ascii");
-  const m = /encoding\s*=\s*["']([^"']+)["']/i.exec(head);
-  const enc = (m?.[1] ?? "utf-8").toLowerCase();
-  if (enc === "utf-8" || enc === "utf8") return buf.toString("utf8");
-  return iconv.decode(buf, enc);
+// 본문과 표의 인라인 서식만 이어 붙인다. 문단과 인접한 칸은 별개의 값으로 남긴다.
+const INLINE_TAG = /^<\/?(?:A|SPAN|FONT|B|I|U|S|EM|STRONG|SMALL|BIG|SUB|SUP|STRIKE|INS|DEL|MARK|NOBR)(?=[\s/>])/i;
+
+const XML_ENTITIES: Record<string, string> = {
+  "&lt;": "<", "&gt;": ">", "&amp;": "&", "&quot;": '"', "&apos;": "'",
+};
+
+function xmlToText(xml: string): string {
+  return normalizeMarkup(xml)
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>|<[^>]+>|&(?:lt|gt|amp|quot|apos|#(?:x[0-9a-fA-F]+|\d+));/g, (part, literal?: string) => {
+      // CDATA 안의 태그 모양 문자열·부등호·엔티티는 해석하지 않는다.
+      if (literal !== undefined) return literal;
+      if (INLINE_TAG.test(part)) return "";
+      // 일반 본문의 참조는 한 번만 푼다. 숫자 범위는 normalizeMarkup에서 확인했다.
+      if (part.startsWith("&#")) {
+        const digits = part.slice(2, -1);
+        return String.fromCodePoint(Number(digits[0] === "x" ? "0" + digits : digits));
+      }
+      return XML_ENTITIES[part] ?? " ";
+    })
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function declaredEncoding(head: string): string {
+  // XML 선언이 우선이다. 거래소 HTML은 짧은 형식과 Content-Type 형식을 모두 쓴다.
+  const declaration = /^\s*<\?xml\s[^<>]*?\bencoding\s*=\s*["']([^"']*)["']/i.exec(head);
+  if (declaration) return declaration[1];
+  const header = head
+    .replace(/<!--[\s\S]*?(?:-->|$)|<!\[CDATA\[[\s\S]*?(?:\]\]>|$)|<(script|style)(?=[\s/>])[^<>]*?(?:\/\s*>|>[\s\S]*?(?:<\/\1\s*>|$))/gi, "")
+    .split(/<body\b|<\/head\b/i, 1)[0];
+  // XML 선언에 인코딩이 없더라도 공시의 메타데이터나 삽입된 HTML을 문서 전체에 적용하지 않는다.
+  const root = /<([a-z][\w.:-]*)(?=[\s/>])/i.exec(header)?.[1];
+  if (!root || !/^(?:html|head|meta)$/i.test(root)) return "utf-8";
+  for (const [tag] of header.matchAll(/<meta\s[^<>]*>/gi)) {
+    const attributes = new Map<string, string>();
+    for (const [, key, double, single, bare] of tag.matchAll(/\s+([\w:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/g)) {
+      attributes.set(key.toLowerCase(), double ?? single ?? bare);
+    }
+    const charset = attributes.get("charset");
+    if (charset) return charset.replace(/\/$/, "");
+    const content = attributes.get("content") ?? "";
+    if (attributes.get("http-equiv")?.toLowerCase() === "content-type" || /^text\/html\b/i.test(content)) {
+      const match = /(?:^|;)\s*charset\s*=\s*["']?([^"';\s]+)/i.exec(content);
+      if (match) return match[1];
+    }
+  }
+  return "utf-8";
+}
+
+function decodeXml(buf: Buffer, recovered: () => void): string {
+  // UTF-16 선언 자체는 UTF-8로 읽을 수 없다. 바이트 순서 표시 또는 XML의 첫 태그로 먼저 판별한다.
+  const head = buf.subarray(0, 8192);
+  const bom = buf[0] === 0xff && buf[1] === 0xfe ? "utf16le"
+    : buf[0] === 0xfe && buf[1] === 0xff ? "utf16be" : undefined;
+  const bytes = head.toString("latin1");
+  const utf16 = bom ?? (/^(?:[ \t\r\n]\0)*<\0[!?A-Za-z_]\0/.test(bytes) ? "utf16le"
+    : /^(?:\0[ \t\r\n])*\0<\0[!?A-Za-z_]/.test(bytes) ? "utf16be" : undefined);
+  if (utf16) {
+    if (buf.length % 2) throw new Error("UTF-16 원문의 마지막 바이트가 없습니다.");
+    const xml = iconv.decode(bom ? buf.subarray(2) : buf, utf16);
+    if (/[\0\uD800-\uDFFF]/u.test(xml)) throw new Error("UTF-16 원문의 문자 구성이 잘못됐습니다.");
+    return xml;
+  }
+  const enc = declaredEncoding(head.toString("utf8")).trim().toLowerCase();
+  if (buf.includes(0) || /^(?:utf[-_]?16|ucs[-_]?2)/.test(enc)) {
+    throw new Error("원문 바이트의 문자 인코딩을 확인할 수 없습니다.");
+  }
+  const utf8 = enc === "utf-8" || enc === "utf8";
+  const xml = utf8 ? buf.toString("utf8") : iconv.decode(buf, enc);
+  // 손상된 바이트를 대체 문자로 바꾼 결과는 완전한 본문이 아니다. 원래 있던 UTF-8 대체 문자는 보존한다.
+  if (xml.includes("\uFFFD") && (!utf8 || !Buffer.from(xml).equals(buf))) {
+    // 일부 구형 공시는 UTF-8로 명시한 XML을 실제로는 한국어 코드 페이지로 저장했다.
+    // 일반적인 잘림이나 손상을 한글로 오인하지 않도록 DART 문서 구조와 역변환을 모두 확인한다.
+    if (utf8 && /^\s*<\?xml\s[^<>]*?\bencoding\s*=\s*["']utf-?8["'][^<>]*\?>\s*<DOCUMENT(?:\s|>)/i.test(bytes)) {
+      const korean = iconv.decode(buf, "cp949");
+      if (!korean.includes("\uFFFD") && /<DOCUMENT-NAME(?:\s[^<>]*)?>[^<>]*[가-힣]{2}[^<>]*<\/DOCUMENT-NAME>/i.test(korean.slice(0, 8192))
+          && iconv.encode(korean, "cp949").equals(buf)) {
+        recovered();
+        return korean;
+      }
+    }
+    throw new Error("원문에 해독할 수 없는 바이트가 있습니다.");
+  }
+  return xml;
 }

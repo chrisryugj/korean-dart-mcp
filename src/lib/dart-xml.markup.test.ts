@@ -82,3 +82,21 @@ it("format=text 도 글자로 쓴 꺾쇠를 양쪽 다 살린다", async () => {
   const r = (await downloadDocumentTool.handler({ rcept_no: "20240101000001", format: "text" }, ctx)) as any;
   expect(r.content).toBe("<당기> <BGMI>");
 });
+
+it("CDATA의 제목과 금액은 태그와 엔티티까지 그대로 두고 바깥 서식만 제거한다", () => {
+  const title = "<style>총액 500원</style> &nbsp; &lt;주석&gt;";
+  const body = "<TITLE><![CDATA[" + title + "]]></TITLE>" +
+    "<STYLE>숨긴 서식</STYLE><P>순액&nbsp;<![CDATA[<script>-12,345</script>]]>원</P>";
+  expect(dartXmlToMarkdown(doc(body))).toBe("## " + title + "\n\n순액 <script>-12,345</script>원");
+});
+
+it.each(["STYLE", "SCRIPT"])("주석과 자체 닫힘 %s 뒤의 제목을 다음 서식까지 지우지 않는다", (tag) => {
+  const body = "<!-- <" + tag + "> --><TITLE>첫 제목</TITLE><" + tag + " />" +
+    "<P>기말 700원</P><" + tag + ">숨김</" + tag + "><P>마지막</P>";
+  expect(dartXmlToMarkdown(doc(body))).toBe("## 첫 제목\n\n기말 700원\n\n마지막");
+});
+
+it("주석과 CDATA에만 있는 닫는 태그는 본문의 꺾쇠 글자를 태그로 바꾸지 않는다", () => {
+  const body = "<!-- </BGMI> --><P><BGMI> 매출</P><P><![CDATA[</BGMI>]]></P>";
+  expect(dartXmlToMarkdown(doc(body))).toBe("<BGMI> 매출\n\n</BGMI>");
+});
