@@ -226,7 +226,7 @@ async function printBanner(): Promise<void> {
     await sleep(60);
   }
   console.log();
-  await typewrite(`${c.dim}  MCP Server  ━━  OpenDART 83개 API → 15개 도구${c.reset}`, 12);
+  await typewrite(`${c.dim}  MCP Server  ━━  OpenDART 18개 MCP 도구${c.reset}`, 12);
   console.log();
   console.log(`${c.cyan}  ${"━".repeat(52)}${c.reset}`);
   console.log();
