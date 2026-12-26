@@ -20,7 +20,7 @@ const Input = z.object({
     .max(10)
     .describe("회사 1~10개. 1개면 시계열+체크리스트, 2+면 비교+랭킹 추가"),
   years: z.number().int().min(3).max(15).default(10).describe("과거 N년 (기본 10)"),
-  end_year: z.number().int().min(2016).optional().describe("기준연도 (미지정=작년, 작년 사업보고서가 아직 없으면 재작년)"),
+  end_year: z.number().int().min(2016).optional().describe("기준연도 (미지정=작년, 작년 사업보고서가 조회되지 않으면 재작년)"),
   prefer_consolidated: z.boolean().default(true).describe("연결재무제표 우선"),
 });
 
