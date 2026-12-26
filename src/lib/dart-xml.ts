@@ -40,7 +40,13 @@ const SKIP_TAGS = new Set([
   "IMG-CAPTION",
   // LIBRARY 는 넣지 말 것 — 감사보고서·재무제표 4종 같은 본문을 감싸는 컨테이너다 (#3).
   "FORMULA-VERSION",
+  "HEAD", // 거래소 공시(HTML)의 제목·스타일
+  "STYLE",
+  "SCRIPT",
 ]);
+
+// 거래소 공시는 HTML 이라 <br>, <meta …> 를 닫지 않는다.
+const VOID_TAGS = new Set(["HR", "IMG", "INPUT", "LINK", "META"]);
 
 const SECTION_DEPTH: Record<string, number> = {
   "SECTION-1": 2,
@@ -81,16 +87,21 @@ function decodeHtmlEntities(xml: string): string {
  * 2. 짝이 어긋난 따옴표: 영문 라벨이 `ENG="Other receivables and others""` 처럼 온다.
  *    변환에 쓰는 속성은 병합 칸뿐이라 COLSPAN·ROWSPAN 만 남긴다.
  */
-function normalizeMarkup(xml: string): string {
-  const names = new Set(Array.from(xml.matchAll(/<\/([A-Za-z][\w-]*)\s*>/g), (m) => m[1]));
+export function normalizeMarkup(xml: string): string {
+  const names = new Set(Array.from(xml.matchAll(/<\/([A-Za-z][\w-]*)\s*>/g), (m) => m[1].toUpperCase()));
   // 온전한 속성값(`="…"`) 안에 든 `<` 와 `>` 는 태그의 끝으로 보지 않는다.
   return xml.replace(
     /<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<(?![!?])(?:(\/?)([A-Za-z][\w-]*)((?:="[^"]*"(?=[\s/>])|[^<>=]|=(?!"[^"]*"[\s/>]))*)>)?/g,
-    (whole, slash = "", name, attrs = "") => {
+    (whole, slash = "", rawName = "", attrs = "") => {
       if (whole.startsWith("<!")) return whole; // 주석과 CDATA
-      const selfClosing = attrs.endsWith("/") ? "/" : "";
-      if (!name || !(names.has(name) || selfClosing)) return "&lt;" + whole.slice(1);
-      const spans = slash ? "" : (attrs.match(/\s(?:COL|ROW)SPAN="\d+"/gi) ?? []).join("");
+      const name = rawName.toUpperCase();
+      if (name === "BR") return " ";
+      const selfClosing = attrs.endsWith("/") || (VOID_TAGS.has(name) && !names.has(name)) ? "/" : "";
+      if (!names.has(name) && !selfClosing) return "&lt;" + whole.slice(1);
+      const spans = Array.from(
+        attrs.matchAll(/\s((?:COL|ROW)SPAN)\s*=\s*["']?(\d+)/gi),
+        (m: string[]) => ` ${m[1].toUpperCase()}="${m[2]}"`,
+      ).join("");
       return `<${slash}${name}${spans}${selfClosing}>`;
     },
   );
@@ -132,10 +143,6 @@ function convertNode(node: any, titleDepth: number): string {
   if (tag === "TABLE-GROUP") {
     return renderChildren(node, titleDepth);
   }
-  if (tag === "BR") {
-    return "\n";
-  }
-
   return renderChildren(node, titleDepth);
 }
 

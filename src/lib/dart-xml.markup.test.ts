@@ -29,8 +29,15 @@ it.each([
   expect(md).toBe("| 미수금 |  |\n| --- | --- |\n| 1 | 2 |");
 });
 
+it("거래소 공시(HTML)의 닫지 않는 태그와 작은따옴표 병합 칸을 읽는다", () => {
+  const html =
+    '<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN" "http://www.w3.org/TR/html4/loose.dtd">\n<html><head><meta content="gdi" http-equiv="X-UA"><STYLE>.xforms { font-size: 10px }</STYLE><title>제목</title></head>' +
+    "<body><P>주식분할 결정</P><table><tr><td colspan='2'>가<br>나</td></tr><tr><td>1</td><td>2</td></tr></table></body></html>";
+  expect(dartXmlToMarkdown(html)).toBe("주식분할 결정\n\n| 가 나 |  |\n| --- | --- |\n| 1 | 2 |");
+});
+
 it("스스로 닫는 태그와 주석, CDATA 는 그대로 읽는다", () => {
-  expect(dartXmlToMarkdown(doc("<!-- <X> --><P>가<BR/>나 <![CDATA[<다>]]></P>"))).toBe("가나 <다>");
+  expect(dartXmlToMarkdown(doc("<!-- <X> --><P>가<BR/>나 <![CDATA[<다>]]></P>"))).toBe("가 나 <다>");
 });
 
 it("해석하지 못한 파일을 download_document 가 warning 으로 알린다", async () => {

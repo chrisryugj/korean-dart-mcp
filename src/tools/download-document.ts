@@ -15,7 +15,7 @@
 import { z } from "zod";
 import iconv from "iconv-lite";
 import { defineTool } from "./_helpers.js";
-import { dartXmlToMarkdown } from "../lib/dart-xml.js";
+import { dartXmlToMarkdown, normalizeMarkup } from "../lib/dart-xml.js";
 import { safeUnzipToMemory } from "../utils/safe-zip.js";
 
 const Input = z.object({
@@ -62,8 +62,9 @@ export const downloadDocumentTool = defineTool({
     const render = (xml: string): string => {
       if (args.format === "raw") return xml;
       if (args.format === "text") {
-        return xml
+        return normalizeMarkup(xml)
           .replace(/<[^>]+>/g, " ")
+          .replace(/&lt;/g, "<")
           .replace(/\s+/g, " ")
           .trim();
       }
