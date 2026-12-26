@@ -134,7 +134,9 @@ function checkComparisons(items: Row[], singleCode: string, fallback: string, wa
     }
     // 다중사 응답에서 소속이 없거나 주요계정의 연결·별도 구분이 없으면 임의로 묶지 않는다.
     if (!code || !basis || !section || !(id || name)) continue;
-    const key = JSON.stringify([code, basis, section, id, name, field(row.account_detail)]);
+    // 표준계정코드가 없으면 유동·비유동의 "금융업채권"처럼 이름이 같은 다른 계정이 있어 순서(ord)까지 본다.
+    const order = id.startsWith("-") ? field(row.ord) : "";
+    const key = JSON.stringify([code, basis, section, id, name, field(row.account_detail), order]);
     const seen = groups.get(key) ?? new Map<string, string>();
     groups.set(key, seen);
     for (const column of comparisons) {

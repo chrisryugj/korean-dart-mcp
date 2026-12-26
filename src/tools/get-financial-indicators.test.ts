@@ -97,15 +97,32 @@ it("결산일이 다른 두 회사의 값은 각자의 기준일로 표시하고
   expect(same.incomplete).toBe(false);
 });
 
-it("식별할 수 없는 지표와 무효 날짜·결측치·숫자가 아닌 값을 제외한다", async () => {
+it("식별할 수 없는 지표와 무효 날짜·숫자가 아닌 값을 제외한다", async () => {
   const r = await run([null, {}, { ...row, idx_code: "", idx_nm: "" },
     { ...row, stlm_dt: "2024-02-30" }, { ...row, stlm_dt: "2024-12-31T00:00:00Z" },
-    ...[" ", "-", null, "NaN", "1,2", false].map((idx_val) => ({ ...row, idx_val })),
+    ...["NaN", "1,2", false].map((idx_val) => ({ ...row, idx_val })),
   ]);
   expect(r).toMatchObject({
     incomplete: true, data_points: 0, indicator_rows: 0, pivot: [],
-    statuses: [{ outcome: "unusable", excluded_count: 11, missing_corp_codes: [a] }],
+    statuses: [{ outcome: "unusable", excluded_count: 8, missing_corp_codes: [a] }],
   });
+});
+
+it("DART 가 값 없이 보낸 지표는 빈칸으로 남기고 조회가 불완전하다고 하지 않는다", async () => {
+  // 삼성전자 2024 수익성지표 15행 가운데 4행은 idx_val 자체가 없다
+  const { idx_val, ...bare } = { ...row, idx_code: "M211100", idx_nm: "세전계속사업이익률" };
+  for (const blank of [bare, { ...bare, idx_val: null }, { ...bare, idx_val: " " }, { ...bare, idx_val: "-" }]) {
+    const r = await run([row, blank]);
+    expect(r).toMatchObject({
+      incomplete: false, warnings: [], data_points: 1, indicator_rows: 2,
+      statuses: [{ outcome: "ok", excluded_count: 0, no_value_count: 1, missing_cell_count: 0 }],
+    });
+    expect(r.pivot[1]).toMatchObject({ idx_nm: "세전계속사업이익률", stlm_dt: "2024-12-31", values: { [a]: null } });
+    expect(r.markdown).toContain("| 세전계속사업이익률 | - |");
+  }
+  expect(await run([bare])).toMatchObject({ statuses: [{ outcome: "no_data", excluded_count: 0 }] });
+  // 뒤에 값이 오면 그 값을 쓴다
+  expect((await run([{ ...bare }, { ...bare, idx_val: "3" }])).pivot[0].values).toEqual({ [a]: "3" });
 });
 
 it("같은 셀의 동등한 표기는 한 번만 세고 다른 회사의 누락은 지표별로 센다", async () => {

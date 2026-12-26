@@ -220,3 +220,12 @@ it("정밀도가 손실되는 JSON 금액은 정확한 정수 원문으로 간�
   const unsafe = { ...quarter, sj_div: "IS", account_nm: "매출액", thstrm_add_amount: 2 ** 53 };
   await expect(mockQuery({ status: "000", list: [unsafe] }).request(fullArgs)).rejects.toThrow(/정밀도/);
 });
+
+it("표준계정코드가 없는 같은 이름의 계정은 순서가 다르면 충돌로 보지 않는다", async () => {
+  // 현대자동차 연결 재무상태표에는 "금융업채권"이 유동(ord 9)과 비유동(ord 21)에 한 번씩 있다
+  const loan = { ...quarter, sj_div: "BS", account_id: "-표준계정코드 미사용-", account_nm: "금융업채권" };
+  const rows = [{ ...loan, ord: "9", thstrm_amount: "514" }, { ...loan, ord: "21", thstrm_amount: "764" }];
+  expect(await mockQuery({ status: "000", list: rows }).request(fullArgs)).toMatchObject({ conflict_count: 0, warnings: [] });
+  rows[1].ord = "9";
+  expect(await mockQuery({ status: "000", list: rows }).request(fullArgs)).toMatchObject({ conflict_count: 1 });
+});

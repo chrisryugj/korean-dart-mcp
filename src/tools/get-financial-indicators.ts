@@ -12,7 +12,7 @@
 
 import { decimal } from "../lib/financial-value.js";
 import { z } from "zod";
-import { calendarDay, defineTool, resolveCorp } from "./_helpers.js";
+import { calendarDay, defineTool, failureCause, resolveCorp, statusCause } from "./_helpers.js";
 
 const IDX_CL: Record<string, { code: string; ko: string }> = {
   profitability: { code: "M210000", ko: "수익성지표" },
@@ -69,10 +69,11 @@ type Cell = {
   value: string; amount: string; date: string | null; missingDate: boolean;
   name: string; basis: string; currency: string;
 };
-type Indicator = { code: string; cells: Map<string, Cell | null> };
+/** blank 는 DART 가 값 없이 보낸 회사와 결산일. 삼성전자도 이자보상배율 같은 지표는 idx_val 없이 온다 */
+type Indicator = { code: string; name: string; cells: Map<string, Cell | null>; blank: Map<string, string | null> };
 
 function collectCategory(
-  category: string, response: unknown, failed: boolean, requested: Set<string>, year: string, report: string,
+  category: string, response: unknown, failure: string | null, requested: Set<string>, year: string, report: string,
   singleCode: string | undefined,
 ) {
   const label = IDX_CL[category].ko;
@@ -107,11 +108,12 @@ function collectCategory(
     const name = field(row.idx_nm);
     const value = field(row.idx_val);
     const amount = decimal(value);
+    const blank = row.idx_val == null || (typeof row.idx_val === "string" && !value);
     const sourceDay = field(row.stlm_dt);
     const day = sourceDay ? calendarDay(sourceDay) : null;
     if (!company || !requested.has(company) || (rowYear && rowYear !== year) || (rowReport && rowReport !== report)
         || (rowCategory && rowCategory !== IDX_CL[category].code) || (!code && !name)
-        || (sourceDay && !day) || amount === null) {
+        || (sourceDay && !day) || (amount === null && !blank)) {
       excluded++;
       continue;
     }
@@ -125,8 +127,12 @@ function collectCategory(
     const key = code ? "code:" + code : "name:" + name;
     let group = groups.get(key);
     if (!group) {
-      group = { code, cells: new Map() };
+      group = { code, name, cells: new Map(), blank: new Map() };
       groups.set(key, group);
+    }
+    if (amount === null) {
+      group.blank.set(company, date);
+      continue;
     }
     // 연결·별도와 통화는 응답에 명시된 경우에만 같은 칸의 다른 행과 대조한다.
     const basis = field(row.fs_div).toUpperCase();
@@ -153,6 +159,7 @@ function collectCategory(
   const seen = new Set<string>();
   let count = 0;
   let conflicts = 0;
+  let blanks = 0;
   let mixedDates = false;
   let mixedBasis = false;
   const knownDates = new Map<string, Set<string>>();
@@ -179,6 +186,12 @@ function collectCategory(
       seen.add(company);
       count++;
     }
+    for (const [company, date] of group.blank) {
+      if (group.cells.has(company)) continue;
+      values[company] = null;
+      dates[company] = date;
+      blanks++;
+    }
     const unique = new Set(Object.values(dates));
     if (!unique.size) continue;
     if ([...unique].filter((date) => date !== null).length > 1) mixedDates = true;
@@ -188,23 +201,23 @@ function collectCategory(
       mixedBasis = true;
     }
     pivot.push({
-      category, category_ko: label, idx_code: group.code, idx_nm: [...names][0] ?? "",
+      category, category_ko: label, idx_code: group.code, idx_nm: [...names][0] ?? group.name,
       stlm_dt: unique.size === 1 ? [...unique][0] : null, stlm_dt_by_corp: dates, values,
       ...(knownBases.length ? { fs_div_by_corp: bases } : {}),
     });
   }
 
   const missing = [...requested].filter((code) => !seen.has(code));
-  const gaps = pivot.length * requested.size - count;
+  const gaps = pivot.length * requested.size - count - blanks;
   const inconsistent = status === "013" && raw.list != null && (!Array.isArray(raw.list) || raw.list.length > 0);
-  const outcome = failed ? "request_error" : inconsistent ? "invalid_response" : status === "013" ? "no_data"
+  const outcome = failure !== null ? "request_error" : inconsistent ? "invalid_response" : status === "013" ? "no_data"
     : !status ? "invalid_response" : status !== "000" ? "api_error"
     : !Array.isArray(raw.list) && !isRow(raw.list) ? "invalid_response"
-    : !rows.length ? "empty" : !count ? "unusable"
+    : !rows.length ? "empty" : !count ? excluded || conflicts ? "unusable" : "no_data"
     : excluded || conflicts || gaps || unverified || mixedBasis || mixedDates ? "partial" : "ok";
   const message = {
-    request_error: "조회 요청에 실패했습니다.", no_data: "제공된 자료가 없습니다.",
-    invalid_response: "응답 형식이 올바르지 않습니다.", api_error: "DART가 오류를 반환했습니다.",
+    request_error: "조회 요청에 실패했습니다." + (failure ?? ""), no_data: "제공된 자료가 없습니다.",
+    invalid_response: "응답 형식이 올바르지 않습니다.", api_error: "DART가 오류를 반환했습니다. " + statusCause(status),
     empty: "정상 응답 코드이지만 목록이 비었습니다.", unusable: "검증 가능한 값이 없습니다.",
     partial: "일부 지표만 확인했습니다.", ok: "정상 조회했습니다.",
   }[outcome];
@@ -220,7 +233,7 @@ function collectCategory(
     pivot, warnings, knownDates,
     summary: {
       category, status, message, count, outcome, raw_count: rows.length, excluded_count: excluded,
-      unverified_count: unverified, missing_fields: [...missingFields],
+      no_value_count: blanks, unverified_count: unverified, missing_fields: [...missingFields],
       conflict_count: conflicts, missing_corp_codes: missing, missing_cell_count: gaps,
     },
   };
@@ -288,10 +301,10 @@ export const getFinancialIndicatorsTool = defineTool({
         response = await ctx.client.getJson<unknown>(`${op}.json`, {
           corp_code, bsns_year: args.bsns_year, reprt_code, idx_cl_code: IDX_CL[cat].code,
         });
-      } catch {
-        return collectCategory(cat, null, true, requested, args.bsns_year, reprt_code, singleCode);
+      } catch (e) {
+        return collectCategory(cat, null, failureCause(e), requested, args.bsns_year, reprt_code, singleCode);
       }
-      return collectCategory(cat, response, false, requested, args.bsns_year, reprt_code, singleCode);
+      return collectCategory(cat, response, null, requested, args.bsns_year, reprt_code, singleCode);
     }));
 
     // 보고서 하나에서 같은 회사의 결산일이 지표마다 달라도 서로 다른 회사의 결산월 차이로 넘기지 않는다.
