@@ -29,8 +29,8 @@ it("rcept_dt 가 없는 응답도 결정일로 날짜를 채우고 최신순으�
 
 it.each([
   [{ rcept_no: "20240305000129", aq_dd: "2024년 03월 05일" }, "2024-03-05"],
-  [{ rcept_no: "20240305000129", bddd: "-" }, "2024-03-05"], // 결정일이 없으면 접수번호
-  [{ rcept_no: "20240305000129", rcept_dt: "2024-03-04" }, "2024-03-04"],
+  [{ rcept_no: "20200526000070", fric_bddd: "2020년 03월 03일" }, "2020-03-03"], // HLB 유무상증자
+  [{ rcept_no: "20221129000416", ssl_bgd: "2022년 08월 16일" }, "2022-11-29"], // HLB 유상증자: 결정일 항목이 없다
   [{}, ""],
 ])("pickEventDate(%j) → %s", (item, date) => {
   expect(pickEventDate(item as Record<string, string>)).toBe(date);
