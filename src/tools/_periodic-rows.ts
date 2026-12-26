@@ -1,4 +1,4 @@
-import { calendarDay } from "./_helpers.js";
+import { calendarDay, statusCause } from "./_helpers.js";
 
 type Item = Record<string, string>;
 type Scope = { corp_code: string; bsns_year: string; reprt_code: string };
@@ -12,7 +12,7 @@ export function periodicRows(raw: PeriodicResponse, scope: Scope, singlePeriod: 
   let unknown = 0;
   let unknownDates = 0;
   if (raw.status !== "000") {
-    if (raw.status !== "013") problems.push("정기보고서 조회에 실패했습니다.");
+    if (raw.status !== "013") problems.push(("정기보고서 조회에 실패했습니다. " + statusCause(raw.status)).trim());
     else if (raw.list != null && (!Array.isArray(raw.list) || raw.list.length)) {
       problems.push("자료 없음 응답에 다른 자료가 섞여 있습니다.");
     }

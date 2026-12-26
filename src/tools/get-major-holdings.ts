@@ -9,7 +9,7 @@
  */
 
 import { z } from "zod";
-import { calendarDay, defineTool, resolveCorp } from "./_helpers.js";
+import { calendarDay, defineTool, failureCause, resolveCorp, statusCause } from "./_helpers.js";
 
 const Input = z.object({
   corp: z.string().min(1).describe("회사명/종목코드/corp_code"),
@@ -108,7 +108,7 @@ export const getMajorHoldingsTool = defineTool({
   name: "get_major_holdings",
   description:
     "지분공시 2종 합성 조회: 대량보유(5%룰) + 임원·주요주주 본인 소유. " +
-    "요청 기간이 실제 제공 범위를 벗어나면 빈 결과만으로 보고가 없다고 단정할 수 없습니다. " +
+    "DART 는 최근 2년치만 제공하므로, 그 전이 빈 것은 보고가 없다는 뜻이 아닙니다. " +
     "같은 날은 접수번호 역순입니다. 번호 미확인 행은 같은 날의 뒤쪽에 두며 해당 건수는 한도 적용 전 missing_receipt_count로 표시합니다. " +
     "partial은 일부 행 제외 또는 조회 실패, truncated는 반환 한도에 따른 절단을 뜻합니다.",
   input: Input,
@@ -129,7 +129,7 @@ export const getMajorHoldingsTool = defineTool({
             const absent = status === "013" && (raw.list == null || (Array.isArray(raw.list) && !raw.list.length));
             return {
               ...empty, status,
-              message: absent ? "조회된 자료가 없습니다." : "지분공시 응답을 확인할 수 없습니다.",
+              message: absent ? "조회된 자료가 없습니다." : ("지분공시 응답을 확인할 수 없습니다. " + statusCause(status)).trim(),
               coverage: absent ? "no_data" : "failed",
             };
           }
@@ -141,8 +141,8 @@ export const getMajorHoldingsTool = defineTool({
             status: raw.status,
             ...selectHoldings(raw.list, record.corp_code, startYmd, endYmd, args.limit),
           };
-        } catch {
-          return { ...empty, coverage: "failed", error: "지분공시 조회 실패" };
+        } catch (e) {
+          return { ...empty, coverage: "failed", error: "지분공시 조회 실패" + failureCause(e) };
         }
       }),
     );

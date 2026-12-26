@@ -69,3 +69,31 @@ export function calendarDay(input: unknown): string | null {
   return Number.isFinite(d.getTime()) && d.toISOString().slice(0, 10) === iso
     ? parts[1] + parts[3] + parts[4] : null;
 }
+
+/** OpenDART 상태 코드의 뜻. 서버가 보낸 문구 대신 이 글로 원인을 알린다. */
+const STATUS_TEXT: Record<string, string> = {
+  "010": "등록되지 않은 인증키",
+  "011": "사용할 수 없는 인증키",
+  "012": "접근할 수 없는 IP",
+  "013": "조회된 자료 없음",
+  "014": "파일 없음",
+  "020": "요청 제한 초과",
+  "021": "조회 가능한 회사 수 초과",
+  "100": "부적절한 요청 값",
+  "101": "부적절한 접근",
+  "800": "DART 시스템 점검 중",
+  "900": "DART 의 정의되지 않은 오류",
+  "901": "인증키 계정의 개인정보 보유기간 만료",
+};
+
+/** 예: "[020] 요청 제한 초과". 숫자 세 자리가 아닌 상태는 싣지 않는다. */
+export function statusCause(status: unknown): string {
+  if (typeof status !== "string" || !/^\d{3}$/.test(status)) return "";
+  return `[${status}]` + (STATUS_TEXT[status] ? " " + STATUS_TEXT[status] : "");
+}
+
+/** DartClient 가 만든 시간 초과와 HTTP 상태만 원인으로 덧붙인다. 그 밖의 예외 문구는 싣지 않는다. */
+export function failureCause(e: unknown): string {
+  const text = e instanceof Error ? e.message : "";
+  return /^DART (?:응답 시간 초과 \([\d.]+초\)|[\w.]+ → HTTP \d{3})$/.test(text) ? ` (${text})` : "";
+}

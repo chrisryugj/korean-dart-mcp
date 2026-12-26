@@ -13,7 +13,7 @@
  */
 
 import { z } from "zod";
-import { calendarDay, defineTool, resolveCorp } from "./_helpers.js";
+import { calendarDay, defineTool, failureCause, resolveCorp, statusCause } from "./_helpers.js";
 import type { DartClient } from "../lib/dart-client.js";
 
 // OpenDART 공시유형 (pblntf_ty) — enum 노출용 별칭
@@ -209,8 +209,8 @@ type Scope = { bgn_de: string; end_de: string; corp_code?: string };
 async function requestPage(client: DartClient, params: Record<string, string | number | undefined>) {
   try {
     return await client.getJson<DartListResp>("list.json", params);
-  } catch {
-    throw new Error("DART 공시 목록 통신 실패");
+  } catch (e) {
+    throw new Error("DART 공시 목록 통신 실패" + failureCause(e));
   }
 }
 
@@ -226,7 +226,7 @@ function readPage(
 ) {
   if (typeof raw?.status !== "string" || !/^\d{3}$/.test(raw.status)) throw new Error("DART 공시 목록 응답 코드 오류");
   if (raw.status !== "000" && raw.status !== "013") {
-    throw new Error(`DART list 오류 [${raw.status}]`);
+    throw new Error("DART list 오류 " + statusCause(raw.status));
   }
   const page = count(raw.page_no) ?? requested;
   const total = count(raw.total_count);

@@ -13,7 +13,7 @@
  */
 
 import { z } from "zod";
-import { defineTool, normalizeDate, resolveCorp } from "./_helpers.js";
+import { defineTool, failureCause, normalizeDate, resolveCorp, statusCause } from "./_helpers.js";
 
 const Input = z.object({
   corp: z.string().min(1).describe("회사명/종목코드/corp_code"),
@@ -230,11 +230,11 @@ export const disclosureAnomalyTool = defineTool({
           });
           if (raw.status !== "000") {
             const status = typeof raw.status === "string" && /^\d{3}$/.test(raw.status) ? raw.status : null;
-            return { year, status, items: [] as AuditItem[] };
+            return { year, status, cause: status === null ? "" : ` (${statusCause(status)})`, items: [] as AuditItem[] };
           }
-          return { year, status: raw.status, items: raw.list ?? [] };
-        } catch {
-          return { year, status: null, items: [] as AuditItem[] };
+          return { year, status: raw.status, cause: "", items: raw.list ?? [] };
+        } catch (e) {
+          return { year, status: null, cause: failureCause(e), items: [] as AuditItem[] };
         }
       }),
     );
@@ -243,7 +243,7 @@ export const disclosureAnomalyTool = defineTool({
       // 당기의 연결과 별도 행을 함께 본다. 어느 한쪽만 비적정이어도 그 의견을 앞세운다.
       const { rows: current, message } = r.status === "000"
         ? currentAuditRows(r.items, r.year, record.corp_code)
-        : { rows: [], message: r.status === "013" ? "감사정보 없음" : "감사정보 조회 실패" };
+        : { rows: [], message: r.status === "013" ? "감사정보 없음" : "감사정보 조회 실패" + r.cause };
       const values = (key: "adtor" | "adt_opinion" | "emphs_matter") =>
         current.map((i) => auditText(i[key])).filter((v): v is string => v !== null);
       const names = [...new Set(values("adtor").map(compact))];

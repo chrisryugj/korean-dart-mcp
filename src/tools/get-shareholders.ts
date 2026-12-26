@@ -12,7 +12,7 @@
  */
 
 import { z } from "zod";
-import { defineTool, resolveCorp } from "./_helpers.js";
+import { defineTool, failureCause, resolveCorp } from "./_helpers.js";
 import { periodicDifferences, periodicRows, type PeriodicResponse } from "./_periodic-rows.js";
 
 const REPORT_CODE = {
@@ -63,9 +63,9 @@ export const getShareholdersTool = defineTool({
             section, endpoint, ...result,
             ...(result.status === "013" && !result.partial ? { message: "조회된 자료가 없습니다." } : {}),
           };
-        } catch {
+        } catch (e) {
           return { section, endpoint, status: null, count: 0, partial: true, items: [],
-            error: "주주 현황을 조회하지 못했습니다." };
+            error: "주주 현황을 조회하지 못했습니다." + failureCause(e) };
         }
       }),
     );

@@ -197,13 +197,13 @@ it("다른 분할 구간의 날짜는 경고하되 전체 기간의 고유한 �
   expect(r).toMatchObject({ returned: 2, truncated: true, warning: expect.stringContaining("구간") });
 });
 
-it("공시 검색 실패는 숫자 오류 코드만 표시하고 원격 응답과 요청 세부를 숨긴다", async () => {
+it("공시 검색 실패는 코드의 뜻만 표시하고 원격 응답과 요청 세부를 숨긴다", async () => {
   for (const fail of [false, true]) {
     const t = setup(() => {
       if (fail) throw new Error("상세주소");
       return { status: "020", message: "오류원문" };
     });
-    await expect(t.run(batch)).rejects.toThrow(fail ? /^DART 공시 목록 통신 실패$/ : /^DART list 오류 \[020\]$/);
+    await expect(t.run(batch)).rejects.toThrow(fail ? /^DART 공시 목록 통신 실패$/ : /^DART list 오류 \[020\] 요청 제한 초과$/);
   }
 });
 

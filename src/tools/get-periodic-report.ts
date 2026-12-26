@@ -6,7 +6,7 @@
  */
 
 import { z } from "zod";
-import { defineTool, resolveCorp } from "./_helpers.js";
+import { defineTool, failureCause, resolveCorp, statusCause } from "./_helpers.js";
 import { periodicRows, type PeriodicResponse } from "./_periodic-rows.js";
 
 const REPORT_CODE = {
@@ -104,14 +104,14 @@ export const getPeriodicReportTool = defineTool({
     let raw: PeriodicResponse;
     try {
       raw = await ctx.client.getJson<PeriodicResponse>(endpoint + ".json", scope);
-    } catch {
-      throw new Error("DART 정기보고서 조회 실패");
+    } catch (e) {
+      throw new Error("DART 정기보고서 조회 실패" + failureCause(e));
     }
     if (typeof raw?.status !== "string" || !/^\d{3}$/.test(raw.status)) {
       throw new Error("DART 정기보고서 조회 실패");
     }
     if (raw.status !== "000" && raw.status !== "013") {
-      throw new Error("DART 정기보고서 조회 실패 [" + raw.status + "]");
+      throw new Error("DART 정기보고서 조회 실패 " + statusCause(raw.status));
     }
     // 이 세 표는 하나의 보고서에 당기·전기·전전기를 각각 별도 행으로 싣는다.
     const singlePeriod = !["auditor_opinion", "audit_service_contract", "non_audit_service_contract"]
