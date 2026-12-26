@@ -53,7 +53,7 @@ const SECTION_DEPTH: Record<string, number> = {
 };
 
 export function dartXmlToMarkdown(xml: string): string {
-  const sanitized = normalizeMarkup(decodeHtmlEntities(xml));
+  const sanitized = normalizeMarkup(xml);
   let doc: any;
   try {
     doc = new DOMParser({ onError: () => {} }).parseFromString(sanitized, "text/xml");
@@ -73,7 +73,15 @@ export function dartXmlToMarkdown(xml: string): string {
  * 마크다운 표 셀에 `과&nbsp;&nbsp;목` 같은 원문이 그대로 실려 나간다.
  */
 function decodeHtmlEntities(xml: string): string {
-  return xml.replace(/&nbsp;/g, " ");
+  // 과거 유상증자 결정 문서의 &cr;도 칸을 나눈다. CDATA는 호출 전에 이미 가렸다.
+  // XML 1.0에 없는 문자 번호는 DOM 파서가 제어 문자나 깨진 글자로 만들기 전에 표기 그대로 둔다.
+  return xml.replace(/&(?:nbsp|cr);|&#(x[0-9a-fA-F]+|\d+);/g, (ref, digits?: string) => {
+    if (!digits) return " ";
+    const n = Number(digits[0] === "x" ? "0" + digits : digits);
+    if (n === 9 || n === 10 || n === 13 || (n >= 0x20 && n <= 0xd7ff)
+        || (n >= 0xe000 && n <= 0xfffd) || (n >= 0x10000 && n <= 0x10ffff)) return ref;
+    return "&amp;" + ref.slice(1);
+  });
 }
 
 /**
@@ -85,13 +93,23 @@ function decodeHtmlEntities(xml: string): string {
  *    변환에 쓰는 속성은 병합 칸뿐이라 COLSPAN·ROWSPAN 만 남긴다.
  */
 export function normalizeMarkup(source: string): string {
-  const xml = source.replace(/<(style|script)\b[\s\S]*?<\/\1\s*>/gi, ""); // 거래소 공시(HTML)
+  // CDATA와 주석에 적힌 태그는 거래소 HTML의 스타일·스크립트나 닫는 태그가 아니다.
+  // CDATA를 먼저 가려야 본문에 쓰인 &nbsp;와 달리 그 안의 엔티티는 글자 그대로 남는다.
+  const literals: string[] = [];
+  const markup = source.replace(/<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>/g, (whole) =>
+    whole.startsWith("<!--") ? "<!---->" : "<![CDATA[" + (literals.push(whole) - 1) + "]]>",
+  );
+  // 스스로 닫은 태그 또는 다음 같은 이름의 시작 태그를 넘어 본문까지 지우지 않는다.
+  const xml = decodeHtmlEntities(markup).replace(
+    /<(style|script)(?=[\s/>])[^<>]*?(?:\/\s*>|>(?:(?!<\1(?=[\s/>]))[\s\S])*?<\/\1\s*>)/gi, "",
+  );
   const names = new Set(Array.from(xml.matchAll(/<\/([A-Za-z][\w-]*)\s*>/g), (m) => m[1].toUpperCase()));
   // 온전한 속성값(`="…"`) 안에 든 `<` 와 `>` 는 태그의 끝으로 보지 않는다.
   return xml.replace(
     /<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<(?![!?])(?:(\/?)([A-Za-z][\w-]*)((?:="[^"]*"(?=[\s/>])|[^<>=]|=(?!"[^"]*"[\s/>]))*)>)?/g,
     (whole, slash = "", rawName = "", attrs = "") => {
-      if (whole.startsWith("<!")) return whole; // 주석과 CDATA
+      if (whole.startsWith("<![CDATA[")) return literals[Number(whole.slice(9, -3))];
+      if (whole.startsWith("<!--")) return whole;
       const name = rawName.toUpperCase();
       if (name === "BR") return " ";
       const selfClosing = attrs.endsWith("/") || (VOID_TAGS.has(name) && !names.has(name)) ? "/" : "";
@@ -107,8 +125,8 @@ export function normalizeMarkup(source: string): string {
 
 function convertNode(node: any, titleDepth: number): string {
   if (!node) return "";
-  if (node.nodeType === 3) {
-    // Text node
+  if (node.nodeType === 3 || node.nodeType === 4) {
+    // 일반 텍스트와 CDATA
     return ((node.nodeValue ?? "") as string).replace(/[ \t]+/g, " ").replace(/\n+/g, " ");
   }
   if (node.nodeType !== 1) return ""; // Element 아니면 스킵 (comment 등)
@@ -154,16 +172,44 @@ function renderChildren(el: any, titleDepth: number): string {
   return out;
 }
 
-function inlineText(el: any): string {
-  return String(el?.textContent ?? "").replace(/\s+/g, " ").trim();
+function inlineText(el: any, nested?: string[]): string {
+  // 문단이나 표가 이어질 때만 나눈다. 인라인 태그로 나뉜 숫자·부호는 그대로 잇는다.
+  let text = "";
+  const visit = (node: any) => {
+    if (node.nodeType === 3 || node.nodeType === 4) {
+      text += node.nodeValue ?? "";
+      return;
+    }
+    if (node.nodeType !== 1) return;
+    const name = String(node.nodeName).toUpperCase();
+    if (nested && name === "TABLE") {
+      const table = renderTable(node);
+      if (table) {
+        const number = nested.length + 1;
+        text += ` 〔하위 표 ${number}〕 `;
+        nested.push(`〔하위 표 ${number}〕\n${table}`);
+      }
+      return;
+    }
+    const block = /^(P|DIV|LI|TR|TD|TH|TU|TE|CAPTION)$/.test(name);
+    if (block) text += " ";
+    for (let i = 0; i < node.childNodes.length; i++) visit(node.childNodes[i]);
+    if (block) text += " ";
+  };
+  visit(el);
+  return text.replace(/\s+/g, " ").trim();
 }
 
 function renderTable(table: any): string {
   const trs = collectByTag(table, "TR");
-  if (!trs.length) return "";
+  const caption = collectByTag(table, "CAPTION").map((c) => inlineText(c)).filter(Boolean).join(" ");
+  if (!trs.length) return caption;
+  const nested: string[] = [];
   // 병합 칸(COLSPAN·ROWSPAN)은 격자로 펼친다 — 글은 첫 칸에, 덮인 칸은 빈칸. 안 펼치면 재무제표 머리 행
   // (과목 | 제10(당)기 COLSPAN=2 | 제9(전)기 COLSPAN=2 → 3칸)이 본문 행(5칸)보다 좁아, 뷰어가 넘치는 칸을
   // 버리고 당기 금액이 전기 머리 밑에 선다 (#3).
+  // 한 칸의 병합 폭만큼 나머지 행도 늘어나므로 열 수와 빈칸을 포함한 전체 격자를 함께 제한한다.
+  const maxColumns = Math.min(4096, Math.floor(1_000_000 / trs.length));
   const rows: string[][] = [];
   let covered: number[] = []; // 열마다 위 행의 ROWSPAN 이 이 행부터 더 덮는 행 수
   for (const tr of trs) {
@@ -175,7 +221,11 @@ function renderTable(table: any): string {
       // TE: 재무제표 본문 셀(계정코드 ACODE 를 단 TD). 빠지면 TE 만으로 된 행이 통째로 사라진다 (#3).
       if (c.nodeType === 1 && /^(TD|TH|TU|TE)$/i.test(String(c.nodeName))) cells.push(c);
     }
-    if (!cells.length) continue;
+    if (!cells.length) {
+      // 통째로 병합에 가려진 빈 행도 ROWSPAN의 한 행을 소비한다.
+      covered = covered.map((n) => Math.max(0, n - 1));
+      continue;
+    }
     const row: string[] = [];
     const next: number[] = [];
     const skipCovered = () => {
@@ -187,10 +237,14 @@ function renderTable(table: any): string {
     for (const c of cells) {
       skipCovered();
       const colSpan = spanOf(c, "COLSPAN");
+      if (row.length + colSpan > maxColumns) {
+        // 폭을 잘라 뒤의 금액을 다른 열에 배치하지 않고 표 전체를 원문 순서대로 남긴다.
+        return "[표가 커서 텍스트로 표시합니다.]\n" + inlineText(table);
+      }
       const rowSpan = spanOf(c, "ROWSPAN");
       for (let k = 0; k < colSpan; k++) {
         next[row.length] = rowSpan - 1;
-        row.push(k === 0 ? escapeCell(inlineText(c)) : "");
+        row.push(k === 0 ? escapeCell(inlineText(c, nested)) : "");
       }
     }
     skipCovered();
@@ -201,13 +255,15 @@ function renderTable(table: any): string {
     covered = next;
     rows.push(row);
   }
-  if (!rows.length) return "";
-  const width = Math.max(...rows.map((r) => r.length));
+  if (!rows.length) return caption;
+  const width = rows.reduce((max, row) => Math.max(max, row.length), 0);
   const line = (r: string[]) => `| ${[...r, ...Array(width - r.length).fill("")].join(" | ")} |`;
   return [
+    ...(caption ? [caption, ""] : []),
     `\n${line(rows[0])}`,
     `| ${Array(width).fill("---").join(" | ")} |`,
     ...rows.slice(1).map(line),
+    ...nested.map((part) => "\n" + part),
   ].join("\n");
 }
 
@@ -224,7 +280,10 @@ function collectByTag(parent: any, tag: string): any[] {
     for (let i = 0; i < kids.length; i++) {
       const c = kids[i];
       if (c.nodeType === 1) {
-        if (String(c.nodeName).toUpperCase() === tag) out.push(c);
+        // 안쪽 표에는 별도의 행·열과 머리글이 있다. 바깥 표에 다시 넣지 않는다.
+        const name = String(c.nodeName).toUpperCase();
+        if (name === "TABLE") continue;
+        if (name === tag) out.push(c);
         walker(c);
       }
     }
