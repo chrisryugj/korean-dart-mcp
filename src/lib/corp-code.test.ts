@@ -244,16 +244,88 @@ describe("streamCorpCodeXml & 방어 검증", () => {
     expect(readdirSync(cacheDir).filter((f) => f.includes(".tmp-"))).toEqual([]);
   });
 
-  /** 덤프 한 벌을 적재해 삼성전자를 찾아본다. */
-  async function load(zip: Buffer): Promise<string | undefined> {
+  async function loadResolver(zip: Buffer): Promise<CorpCodeResolver> {
     const resolver = new CorpCodeResolver({ cacheDir, forceRefresh: true });
     await resolver.init({ getZip: async () => zip } as unknown as DartClient);
-    return resolver.search("삼성전자")[0]?.corp_code;
+    return resolver;
   }
-  const record = (code: string, name: string) =>
-    `<list><corp_code>${code}</corp_code><corp_name>${name}</corp_name><stock_code> </stock_code></list>\n`;
+  /** 덤프 한 벌을 적재해 삼성전자를 찾아본다. */
+  async function load(zip: Buffer): Promise<string | undefined> {
+    return (await loadResolver(zip)).search("삼성전자")[0]?.corp_code;
+  }
+  const record = (code: string, name: string, stock = " ", eng = "") =>
+    `<list><corp_code>${code}</corp_code><corp_name>${name}</corp_name>` +
+    `<stock_code>${stock}</stock_code><corp_eng_name>${eng}</corp_eng_name></list>\n`;
   const dump = (body: string) =>
     Buffer.from(`<?xml version="1.0" encoding="UTF-8"?>\n<result>\n${body}</result>\n`, "utf8");
+
+  it("후보는 상장사부터 보여 주고 단일 조회는 회사명·영문명 완전일치를 우선한다", async () => {
+    const xml = dump(
+      record("00000001", "가온전자", "123456", "Gaon Electronics") +
+        record("00000002", "가온", "", "Gaon") +
+        record("00000003", "다온", "", "다온"),
+    );
+    const r = await loadResolver(makeSingleZip("CORPCODE.xml", xml));
+    expect(r.search("가온", 1)[0]?.corp_name).toBe("가온전자");
+    expect(r.resolve(" 가온 ")?.corp_code).toBe("00000002");
+    expect(r.resolve("gaon")?.corp_code).toBe("00000002");
+    expect(r.resolve("다온")?.corp_code).toBe("00000003");
+    expect(r.resolve("가온전")?.corp_code).toBe("00000001");
+    expect(r.resolve("%")).toBeUndefined();
+    expect(r.resolve("_")).toBeUndefined();
+  });
+
+  it("회사명과 영문명이 대소문자만 다른 두 법인도 모두 후보로 알린다", async () => {
+    const xml = dump(record("00000001", "GAON") + record("00000002", "가온", "", "Gaon"));
+    const r = await loadResolver(makeSingleZip("CORPCODE.xml", xml));
+    expect(() => r.resolve("gAoN")).toThrow(/00000001, 00000002$/);
+  });
+
+  it("서로 다른 법인의 이름이 일치하면 코드를 요청하고 코드와 알려진 별칭은 우선한다", async () => {
+    const xml = dump(
+      record("00000001", "가온", "123456") +
+        record("00000002", "네이버", "", "가온") +
+        record("00000003", "123456", "", "00000002") +
+        record("00266961", "NAVER"),
+    );
+    const r = await loadResolver(makeSingleZip("CORPCODE.xml", xml));
+    expect(() => r.resolve("가온")).toThrow(/법인코드/);
+    expect(r.resolve("123456")?.corp_code).toBe("00000001");
+    expect(r.resolve("00000002")?.corp_name).toBe("네이버");
+    expect(r.resolve("네이버")?.corp_code).toBe("00266961");
+  });
+
+  it("상장사 50곳에 가린 동명 법인의 코드를 오류에서 확인하고 선택할 수 있다", async () => {
+    const listed = Array.from({ length: 50 }, (_, i) =>
+      record(String(10000000 + i), `가온전자${i}`, String(100000 + i))).join("");
+    const xml = dump(listed + record("00000001", "가온") + record("00000002", "가온"));
+    const r = await loadResolver(makeSingleZip("CORPCODE.xml", xml));
+    expect(r.search("가온", 50).every((row) => row.stock_code)).toBe(true);
+    expect(() => r.resolve("가온")).toThrow(/00000001.*00000002/);
+    expect(r.resolve("00000002")?.corp_code).toBe("00000002");
+  });
+
+  it.each([50, 51])("동명 법인 %i곳 중 50곳까지만 표시하고 생략한 경우에만 알린다", async (count) => {
+    const codes = Array.from({ length: count }, (_, i) => String(10000000 + i));
+    const xml = dump(codes.map((code) => record(code, "가온")).reverse().join(""));
+    const r = await loadResolver(makeSingleZip("CORPCODE.xml", xml));
+    const shown = codes.slice(0, 50).join(", ");
+    const suffix = count === 51 ? /\. 처음 50건만 표시했습니다\. 후보가 더 있습니다\./.source : "";
+    expect(() => r.resolve("가온")).toThrow(new RegExp(`일치 코드 ${shown}${suffix}$`));
+  });
+
+  it("부분 검색에서 밑줄, 퍼센트, 이스케이프 문자도 그대로 찾는다", async () => {
+    const xml = dump(
+      record("00000001", "AxB", "123456") +
+        record("00000002", "A%B전자", "", "C_D! Inc"),
+    );
+    const r = await loadResolver(makeSingleZip("CORPCODE.xml", xml));
+    expect(r.resolve("A_B")).toBeUndefined();
+    expect(r.resolve("%")?.corp_code).toBe("00000002");
+    expect(r.resolve("_")?.corp_code).toBe("00000002");
+    expect(r.search("A%B").map((c) => c.corp_code)).toEqual(["00000002"]);
+    expect(r.resolve("C_D!")?.corp_code).toBe("00000002");
+  });
 
   it("압축하지 않은 ZIP 도 읽는다", async () => {
     expect(await load(makeSingleZip("CORPCODE.xml", dump(record("00126380", "삼성전자")), 0))).toBe("00126380");
