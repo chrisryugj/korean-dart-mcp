@@ -90,7 +90,7 @@ const Input = z.object({
     .min(1)
     .max(365)
     .optional()
-    .describe("begin 대신 오늘 기준 과거 N일 (preset 모드 기본 7, 일반 90)"),
+    .describe("begin 대신 종료일 기준 과거 N일 (preset 모드 기본 7, 일반 90)"),
   kind: z
     .enum(Object.keys(KIND_MAP) as [keyof typeof KIND_MAP, ...(keyof typeof KIND_MAP)[]])
     .optional()
@@ -103,11 +103,11 @@ const Input = z.object({
     .describe(
       "프리셋 22종: treasury_buy/sell/trust · cb/bw/eb_issue · rights_offering/bonus_issue/capital_reduction · merger/split/stock_exchange · business_transfer/acquisition · large_holding_5pct · annual_report/half_report/quarterly_report · audit_report · correction_all · insolvency · litigation. 지정 시 kind·키워드 자동 + 전량 페이지 병렬 수집.",
     ),
-  final_only: z.boolean().default(false).describe("최종보고서만 (정정공시 제외)"),
+  final_only: z.boolean().default(false).describe("최종보고서만 (정정된 공시는 마지막 정정본)"),
   include_corrections: z
     .boolean()
-    .default(false)
-    .describe("정정공시 포함 (preset 모드 전용). correction_all 은 자동 true."),
+    .optional()
+    .describe("정정공시 포함 (배치 모드). 미지정 시 preset 은 제외, all_pages 는 포함. correction_all 과 final_only 는 항상 포함."),
   all_pages: z
     .boolean()
     .default(false)
@@ -161,8 +161,8 @@ function ymd(d: Date): string {
   return `${y}${m}${day}`;
 }
 
-function daysAgo(n: number): string {
-  const d = new Date();
+function daysBefore(end: string, n: number): string {
+  const d = parseYmd(end);
   d.setDate(d.getDate() - n);
   return ymd(d);
 }
@@ -201,19 +201,20 @@ async function fetchAllPages(
   client: DartClient,
   baseParams: Record<string, string | number | undefined>,
   concurrency = 5,
-): Promise<{ items: ListItem[]; totalPages: number }> {
+): Promise<{ items: ListItem[]; totalPages: number; truncated: boolean }> {
   const first = await client.getJson<DartListResp>("list.json", {
     ...baseParams,
     page_no: 1,
     page_count: 100,
   });
-  if (first.status === "013") return { items: [], totalPages: 0 };
+  if (first.status === "013") return { items: [], totalPages: 0, truncated: false };
   if (first.status !== "000") {
     throw new Error(`DART list 오류 [${first.status}]: ${first.message}`);
   }
   const items: ListItem[] = [...(first.list ?? [])];
   const totalPages = Math.min(first.total_page ?? 1, 30); // 상한 30 페이지(=3000건)
-  if (totalPages <= 1) return { items, totalPages };
+  const truncated = (first.total_page ?? 1) > totalPages;
+  if (totalPages <= 1) return { items, totalPages, truncated };
 
   const pages: number[] = [];
   for (let p = 2; p <= totalPages; p++) pages.push(p);
@@ -230,10 +231,12 @@ async function fetchAllPages(
       ),
     );
     for (const r of responses) {
-      if (r.status === "000") items.push(...(r.list ?? []));
+      // 요청 한도(020) 등으로 중간 페이지를 못 받았는데 전부 받은 것처럼 돌려주지 않는다.
+      if (r.status !== "000") throw new Error(`DART list 오류 [${r.status}]: ${r.message}`);
+      items.push(...(r.list ?? []));
     }
   }
-  return { items, totalPages };
+  return { items, totalPages, truncated };
 }
 
 export const searchDisclosuresTool = defineTool({
@@ -251,7 +254,7 @@ export const searchDisclosuresTool = defineTool({
     const end_de = args.end ? normalizeDate(args.end) : ymd(new Date());
     const bgn_de = args.begin
       ? normalizeDate(args.begin)
-      : daysAgo(args.days ?? defaultDays);
+      : daysBefore(end_de, args.days ?? defaultDays);
 
     // corp 해석
     let corp_code: string | undefined;
@@ -325,18 +328,25 @@ export const searchDisclosuresTool = defineTool({
 
     let collected: ListItem[] = [];
     let totalPages = 0;
+    let truncated = false;
     for (const chunk of chunks) {
-      const { items, totalPages: tp } = await fetchAllPages(
+      const { items, totalPages: tp, truncated: cut } = await fetchAllPages(
         ctx.client,
         { ...baseParams, bgn_de: chunk.bgn, end_de: chunk.end },
         args.concurrency,
       );
       collected.push(...items);
       totalPages += tp;
+      truncated ||= cut;
     }
 
+    // DART 는 한 응답 안에서도 [첨부추가] 를 앞에 두는 등 날짜순이 아닐 때가 있다.
+    // 최신순으로 맞춰야 limit 이 오래된 쪽을 자른다.
+    collected.sort((a, b) => b.rcept_dt.localeCompare(a.rcept_dt));
+
+    // 정정 제외는 preset 의 기본값이다. all_pages 는 기간 전체를 돌려준다.
     const includeCorrections =
-      args.include_corrections || args.preset === "correction_all";
+      args.preset === "correction_all" || args.final_only || (args.include_corrections ?? !preset);
 
     const filtered = collected.filter((item) => {
       if (!includeCorrections && /\[(기재정정|첨부정정|첨부추가)\]/.test(item.report_nm)) {
@@ -356,6 +366,7 @@ export const searchDisclosuresTool = defineTool({
       include_corrections: includeCorrections,
       chunks: chunks.length > 1 ? chunks.length : undefined,
       pages_fetched: totalPages,
+      truncated: truncated || limited.length < filtered.length,
       total_fetched: collected.length,
       matched: filtered.length,
       returned: limited.length,
