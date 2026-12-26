@@ -10,8 +10,9 @@
  *       회사 1개 → fnlttSinglIndx, 2개+ → fnlttCmpnyIndx(corp_code 콤마 결합).
  */
 
+import { decimal } from "../lib/financial-value.js";
 import { z } from "zod";
-import { defineTool, resolveCorp } from "./_helpers.js";
+import { calendarDay, defineTool, resolveCorp } from "./_helpers.js";
 
 const IDX_CL: Record<string, { code: string; ko: string }> = {
   profitability: { code: "M210000", ko: "수익성지표" },
@@ -42,38 +43,224 @@ const Input = z.object({
     .describe("지표분류: profitability/stability/growth/activity 또는 all(4종 병렬 호출 후 병합)"),
 });
 
-interface IndxResp {
-  status: string;
-  message: string;
-  list?: Array<Record<string, string>>;
+type Row = Record<string, unknown>;
+type PivotRow = {
+  category: string;
+  category_ko: string;
+  idx_code: string;
+  idx_nm: string;
+  stlm_dt: string | null;
+  stlm_dt_by_corp: Record<string, string | null>;
+  fs_div_by_corp?: Record<string, string>;
+  values: Record<string, string | null>;
+};
+
+function isRow(value: unknown): value is Row {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-/** OpenDART 1-건 응답이 배열 대신 단일 객체로 오는 quirk 방어. */
-function toArray<T>(x: T[] | T | undefined | null): T[] {
-  return Array.isArray(x) ? x : x != null ? [x] : [];
+function field(value: unknown): string {
+  if (typeof value !== "string" && typeof value !== "number") return "";
+  const text = String(value).trim();
+  return text === "-" ? "" : text;
 }
 
-type Pivot = Array<{ category_ko: string; idx_nm: string; values: Record<string, string | null> }>;
+type Cell = {
+  value: string; amount: string; date: string | null; missingDate: boolean;
+  name: string; basis: string; currency: string;
+};
+type Indicator = { code: string; cells: Map<string, Cell | null> };
 
-/** 지표×회사 피벗을 분류별 GitHub 마크다운 표로 렌더 (LLM/사용자 바로 표시용). */
-function renderMarkdown(companies: Array<{ corp_code: string; corp_name: string }>, pivot: Pivot): string {
-  if (!pivot.length) return "(조회된 지표 없음)";
-  const header = `| 지표 | ${companies.map((c) => c.corp_name).join(" | ")} |`;
+function collectCategory(
+  category: string, response: unknown, failed: boolean, requested: Set<string>, year: string, report: string,
+  singleCode: string | undefined,
+) {
+  const label = IDX_CL[category].ko;
+  const raw: Row = isRow(response) ? response : {};
+  const status = typeof raw.status === "string" && /^\d{3}$/.test(raw.status) ? raw.status : null;
+  // 일부 단건 응답은 배열 대신 객체 한 개로 온다. 오류 응답의 목록과 원격 오류 본문은 쓰지 않는다.
+  const rows: unknown[] = status !== "000" ? [] : Array.isArray(raw.list) ? raw.list : isRow(raw.list) ? [raw.list] : [];
+  const groups = new Map<string, Indicator>();
+  let excluded = 0;
+  let unverified = 0;
+  const metadata = ["corp_code", "bsns_year", "reprt_code", "idx_cl_code", "idx_code", "idx_nm", "stlm_dt"];
+  const missingFields = new Set<string>();
+  for (const row of rows) {
+    if (!isRow(row) || metadata
+      .some((key) => row[key] != null && typeof row[key] !== "string" && typeof row[key] !== "number")) {
+      excluded++;
+      continue;
+    }
+    // JSON 숫자는 이미 반올림됐을 수 있다. 같은 크기의 문자열은 그대로 비교할 수 있다.
+    if ((typeof row.idx_val === "number" && Number.isInteger(row.idx_val) && !Number.isSafeInteger(row.idx_val))
+        || (row.fs_div != null && typeof row.fs_div !== "string")
+        || (row.currency != null && typeof row.currency !== "string")) {
+      excluded++;
+      continue;
+    }
+    const explicitCompany = field(row.corp_code);
+    const company = explicitCompany || singleCode;
+    const rowYear = field(row.bsns_year);
+    const rowReport = field(row.reprt_code);
+    const rowCategory = field(row.idx_cl_code);
+    const code = field(row.idx_code);
+    const name = field(row.idx_nm);
+    const value = field(row.idx_val);
+    const amount = decimal(value);
+    const sourceDay = field(row.stlm_dt);
+    const day = sourceDay ? calendarDay(sourceDay) : null;
+    if (!company || !requested.has(company) || (rowYear && rowYear !== year) || (rowReport && rowReport !== report)
+        || (rowCategory && rowCategory !== IDX_CL[category].code) || (!code && !name)
+        || (sourceDay && !day) || amount === null) {
+      excluded++;
+      continue;
+    }
+    const omitted = metadata.filter((key) => !field(row[key]));
+    if (omitted.length) {
+      unverified++;
+      for (const key of omitted) missingFields.add(key);
+    }
+    const date = day ? day.slice(0, 4) + "-" + day.slice(4, 6) + "-" + day.slice(6) : null;
+    // 코드 없는 지표를 이름만 보고 다른 코드의 지표에 합치지 않는다.
+    const key = code ? "code:" + code : "name:" + name;
+    let group = groups.get(key);
+    if (!group) {
+      group = { code, cells: new Map() };
+      groups.set(key, group);
+    }
+    // 연결·별도와 통화는 응답에 명시된 경우에만 같은 칸의 다른 행과 대조한다.
+    const basis = field(row.fs_div).toUpperCase();
+    const currency = field(row.currency).toUpperCase();
+    const prior = group.cells.get(company);
+    if (prior === undefined) group.cells.set(company, { value, amount, date, missingDate: !date, name, basis, currency });
+    // 충돌을 확인한 칸은 같은 값이 다시 와도 살리지 않는다.
+    else if (prior && (prior.amount !== amount || (prior.date && date && prior.date !== date)
+        || (prior.name && name && prior.name !== name)
+        || (prior.basis && basis && prior.basis !== basis)
+        || (prior.currency && currency && prior.currency !== currency))) {
+      group.cells.set(company, null);
+    } else if (prior) {
+      prior.name ||= name;
+      prior.basis ||= basis;
+      prior.currency ||= currency;
+      // 날짜 누락을 표시하면서도 이후 날짜 충돌을 검사할 수 있게 알려진 날짜는 보관한다.
+      prior.date ??= date;
+      if (!date) prior.missingDate = true;
+    }
+  }
+
+  const pivot: PivotRow[] = [];
+  const seen = new Set<string>();
+  let count = 0;
+  let conflicts = 0;
+  let mixedDates = false;
+  let mixedBasis = false;
+  const knownDates = new Map<string, Set<string>>();
+  for (const group of groups.values()) {
+    // 충돌한 회사만 제외한 뒤 남은 회사 사이에서도 같은 코드가 같은 지표인지 확인한다.
+    const names = new Set([...group.cells.values()].map((cell) => cell?.name).filter(Boolean));
+    if (names.size > 1) {
+      conflicts += group.cells.size;
+      continue;
+    }
+    const values: PivotRow["values"] = {};
+    const dates: PivotRow["stlm_dt_by_corp"] = {};
+    const bases: Record<string, string> = {};
+    for (const [company, cell] of group.cells) {
+      if (!cell) { conflicts++; continue; }
+      values[company] = cell.value;
+      if (cell.basis) bases[company] = cell.basis;
+      dates[company] = cell.missingDate ? null : cell.date;
+      if (cell.date) {
+        const datesForCompany = knownDates.get(company) ?? new Set<string>();
+        datesForCompany.add(cell.date);
+        knownDates.set(company, datesForCompany);
+      }
+      seen.add(company);
+      count++;
+    }
+    const unique = new Set(Object.values(dates));
+    if (!unique.size) continue;
+    if ([...unique].filter((date) => date !== null).length > 1) mixedDates = true;
+    // 기준이 제공되지 않는 지표에는 임의로 연결·별도를 부여하지 않는다.
+    const knownBases = Object.values(bases);
+    if (knownBases.length && (new Set(knownBases).size > 1 || knownBases.length < Object.keys(values).length)) {
+      mixedBasis = true;
+    }
+    pivot.push({
+      category, category_ko: label, idx_code: group.code, idx_nm: [...names][0] ?? "",
+      stlm_dt: unique.size === 1 ? [...unique][0] : null, stlm_dt_by_corp: dates, values,
+      ...(knownBases.length ? { fs_div_by_corp: bases } : {}),
+    });
+  }
+
+  const missing = [...requested].filter((code) => !seen.has(code));
+  const gaps = pivot.length * requested.size - count;
+  const inconsistent = status === "013" && raw.list != null && (!Array.isArray(raw.list) || raw.list.length > 0);
+  const outcome = failed ? "request_error" : inconsistent ? "invalid_response" : status === "013" ? "no_data"
+    : !status ? "invalid_response" : status !== "000" ? "api_error"
+    : !Array.isArray(raw.list) && !isRow(raw.list) ? "invalid_response"
+    : !rows.length ? "empty" : !count ? "unusable"
+    : excluded || conflicts || gaps || unverified || mixedBasis || mixedDates ? "partial" : "ok";
+  const message = {
+    request_error: "조회 요청에 실패했습니다.", no_data: "제공된 자료가 없습니다.",
+    invalid_response: "응답 형식이 올바르지 않습니다.", api_error: "DART가 오류를 반환했습니다.",
+    empty: "정상 응답 코드이지만 목록이 비었습니다.", unusable: "검증 가능한 값이 없습니다.",
+    partial: "일부 지표만 확인했습니다.", ok: "정상 조회했습니다.",
+  }[outcome];
+  const warnings: string[] = [];
+  if (outcome !== "ok") warnings.push(`${label} ${message}`);
+  if (excluded) warnings.push(`${label} 요청 불일치·식별값 누락·날짜 또는 지표값 오류로 ${excluded}행을 제외했습니다.`);
+  if (unverified) warnings.push(`${label} ${unverified}행에서 ${[...missingFields].join(", ")} 누락으로 일부 항목을 검증하지 못했습니다.`);
+  if (conflicts) warnings.push(`${label} 중복 값·명칭·결산일·재무제표 기준·통화가 충돌한 ${conflicts}칸을 제외했습니다.`);
+  if (gaps) warnings.push(`${label} 회사별 값이 없는 칸이 ${gaps}개입니다.`);
+  if (mixedBasis) warnings.push(`${label} 회사별 재무제표 기준이 다르거나 일부만 확인돼 직접 비교에 주의가 필요합니다.`);
+  if (mixedDates) warnings.push(`${label} 회사별 결산일이 달라 공통 결산일을 표시하지 않았습니다.`);
+  return {
+    pivot, warnings, knownDates,
+    summary: {
+      category, status, message, count, outcome, raw_count: rows.length, excluded_count: excluded,
+      unverified_count: unverified, missing_fields: [...missingFields],
+      conflict_count: conflicts, missing_corp_codes: missing, missing_cell_count: gaps,
+    },
+  };
+}
+
+/** 서로 다른 결산일을 한 날짜의 값으로 읽지 않도록 각 셀에도 날짜를 표시한다. */
+function renderMarkdown(
+  companies: Array<{ corp_code: string; corp_name: string }>, pivot: PivotRow[], showDates: boolean,
+): string {
+  const escape = (s: string) => s.replace(/[\r\n]+/g, " ").replace(/\|/g, "\\|");
+  const colliding = (labels: string[]) => {
+    const seen = new Set<string>();
+    const duplicates = new Set<string>();
+    for (const label of labels) {
+      if (seen.has(label)) duplicates.add(label);
+      seen.add(label);
+    }
+    return duplicates;
+  };
+  const duplicateCompanies = colliding(companies.map((c) => c.corp_name));
+  const names = companies.map((c) =>
+    escape(duplicateCompanies.has(c.corp_name) ? `${c.corp_name} (${c.corp_code})` : c.corp_name));
+  const header = `| 지표 | ${names.join(" | ")} |`;
+  const duplicateIndicators = colliding(pivot.map((r) => r.category + "/" + r.idx_nm));
   const sep = `|---|${companies.map(() => "---:").join("|")}|`;
-  const byCat = new Map<string, Pivot>();
-  for (const p of pivot) {
-    const arr = byCat.get(p.category_ko) ?? [];
-    arr.push(p);
-    byCat.set(p.category_ko, arr);
+  const byCat = new Map<string, string[]>();
+  for (const row of pivot) {
+    const cells = companies.map(({ corp_code }) => {
+      const value = row.values[corp_code];
+      if (value == null) return "-";
+      const dated = row.stlm_dt && !showDates ? value : `${value} (${row.stlm_dt_by_corp[corp_code] ?? "결산일 미확인"})`;
+      return row.fs_div_by_corp ? `${dated} [${escape(row.fs_div_by_corp[corp_code] ?? "기준 미확인")}]` : dated;
+    });
+    const lines = byCat.get(row.category_ko) ?? [];
+    const name = row.idx_nm && row.idx_code && duplicateIndicators.has(row.category + "/" + row.idx_nm)
+      ? `${row.idx_nm} (${row.idx_code})` : row.idx_nm || row.idx_code;
+    lines.push(`| ${escape(name)} | ${cells.join(" | ")} |`);
+    byCat.set(row.category_ko, lines);
   }
-  const blocks: string[] = [];
-  for (const [cat, rows] of byCat) {
-    const lines = rows.map(
-      (r) => `| ${r.idx_nm} | ${companies.map((c) => r.values[c.corp_code] ?? "-").join(" | ")} |`,
-    );
-    blocks.push(`#### ${cat}\n${header}\n${sep}\n${lines.join("\n")}`);
-  }
-  return blocks.join("\n\n");
+  return [...byCat].map(([cat, lines]) => `#### ${cat}\n${header}\n${sep}\n${lines.join("\n")}`).join("\n\n");
 }
 
 export const getFinancialIndicatorsTool = defineTool({
@@ -81,75 +268,56 @@ export const getFinancialIndicatorsTool = defineTool({
   description:
     "DS003 주요 재무지표(수익성·안정성·성장성·활동성)를 사전계산값으로 조회. " +
     "corps 1개=단일회사(fnlttSinglIndx), 2개+=다중회사(fnlttCmpnyIndx). " +
-    "category='all' 이면 4분류를 병렬 호출해 병합. 원본 재무제표 없이 부채비율·ROE·영업이익률 등을 바로 획득.",
+    "category='all' 이면 4분류를 병렬 호출해 병합. 검증된 지표만 합치며 미확인·부분 실패는 incomplete와 statuses, 회사별 결산일은 stlm_dt_by_corp에 표시합니다.",
   input: Input,
   handler: async (ctx, args) => {
-    const records = args.corps.map((c) => resolveCorp(ctx.resolver, c));
+    const resolved = args.corps.map((c) => resolveCorp(ctx.resolver, c));
+    const records = [...new Map(resolved.map((r) => [r.corp_code, r])).values()];
     const op = records.length === 1 ? "fnlttSinglIndx" : "fnlttCmpnyIndx";
     const reprt_code = REPRT[args.reprt];
     const corp_code = records.map((r) => r.corp_code).join(",");
     const cats =
       args.category === "all" ? (Object.keys(IDX_CL) as string[]) : [args.category];
 
-    const results = await Promise.all(
-      cats.map(async (cat) => {
-        const r = await ctx.client.getJson<IndxResp>(`${op}.json`, {
-          corp_code,
-          bsns_year: args.bsns_year,
-          reprt_code,
-          idx_cl_code: IDX_CL[cat].code,
+    const companies = records.map(({ corp_code, corp_name }) => ({ corp_code, corp_name }));
+    const requested = new Set(companies.map((c) => c.corp_code));
+    const singleCode = records.length === 1 ? records[0].corp_code : undefined;
+    const results = await Promise.all(cats.map(async (cat) => {
+      let response: unknown;
+      try {
+        response = await ctx.client.getJson<unknown>(`${op}.json`, {
+          corp_code, bsns_year: args.bsns_year, reprt_code, idx_cl_code: IDX_CL[cat].code,
         });
-        return {
-          category: cat,
-          status: r.status,
-          message: r.message,
-          rows: toArray<Record<string, string>>(r.list),
-        };
-      }),
-    );
+      } catch {
+        return collectCategory(cat, null, true, requested, args.bsns_year, reprt_code, singleCode);
+      }
+      return collectCategory(cat, response, false, requested, args.bsns_year, reprt_code, singleCode);
+    }));
 
-    // 지표 × 회사 피벗 (idx_code 로 병합 → 행=지표, 열=회사). 다중회사 비교 가독성↑
-    const companies = records.map((r) => ({ corp_code: r.corp_code, corp_name: r.corp_name }));
-    const pivotMap = new Map<
-      string,
-      {
-        category: string;
-        category_ko: string;
-        idx_code: string;
-        idx_nm: string;
-        stlm_dt: string | null;
-        values: Record<string, string | null>;
+    // 보고서 하나에서 같은 회사의 결산일이 지표마다 달라도 서로 다른 회사의 결산월 차이로 넘기지 않는다.
+    const warnings = results.flatMap((r) => r.warnings);
+    const conflictingDates: Record<string, string[]> = {};
+    for (const company of requested) {
+      const days = new Set<string>();
+      for (const result of results) {
+        for (const day of result.knownDates.get(company) ?? []) days.add(day);
       }
-    >();
-    let dataPoints = 0;
-    for (const res of results) {
-      for (const row of res.rows) {
-        const key = row.idx_code || `${res.category}:${row.idx_nm}`;
-        let p = pivotMap.get(key);
-        if (!p) {
-          p = {
-            category: res.category,
-            category_ko: IDX_CL[res.category].ko,
-            idx_code: row.idx_code ?? "",
-            idx_nm: row.idx_nm ?? "",
-            stlm_dt: row.stlm_dt ?? null,
-            values: {},
-          };
-          pivotMap.set(key, p);
-        }
-        p.values[row.corp_code ?? "?"] = row.idx_val ?? null;
-        dataPoints++;
-      }
+      if (days.size < 2) continue;
+      conflictingDates[company] = [...days].sort();
+      warnings.push(`${company}의 지표별 결산일이 서로 다릅니다. ${conflictingDates[company].join(", ")}`);
     }
-    const pivot = [...pivotMap.values()];
-
-    // DART '침묵 실패' 방어: 무자료면 입력 점검 안내
-    const note =
-      dataPoints === 0
-        ? `조회된 지표 없음. corp_code(${companies.map((c) => c.corp_code).join(",")})·사업연도(${args.bsns_year}, 2023~만 제공)·보고서코드(${reprt_code}) 확인. ` +
-          `corp_code 가 8자리가 아니면 회사명을 잘못 넣은 것일 수 있습니다(DART 는 이 경우 status 013).`
-        : undefined;
-
+    const showDates = Object.keys(conflictingDates).length > 0;
+    const statuses = results.map(({ summary, knownDates }) => {
+      if (summary.outcome === "ok" && [...knownDates.keys()].some((code) => conflictingDates[code])) {
+        return { ...summary, outcome: "partial", message: "같은 회사의 지표별 결산일이 달라 기간을 확인해야 합니다." };
+      }
+      return summary;
+    });
+    const pivot = results.flatMap((r) => r.pivot);
+    const incomplete = statuses.some((s) => s.outcome !== "ok");
+    const note = pivot.length ? undefined : statuses.every((s) => s.outcome === "no_data")
+      ? "조회된 지표 없음. 회사 코드·사업연도·보고서 종류와 제공 기간을 확인하세요."
+      : "확인 가능한 지표가 없습니다. 분류별 조회 상태와 제외 사유를 확인하세요.";
     return {
       tool: "get_financial_indicators",
       endpoint: op,
@@ -157,17 +325,15 @@ export const getFinancialIndicatorsTool = defineTool({
       bsns_year: args.bsns_year,
       reprt_code,
       categories: cats,
-      statuses: results.map((r) => ({
-        category: r.category,
-        status: r.status,
-        message: r.message,
-        count: r.rows.length,
-      })),
-      data_points: dataPoints,
+      statuses,
+      data_points: statuses.reduce((n, s) => n + s.count, 0),
       indicator_rows: pivot.length,
+      incomplete,
+      ...(showDates ? { conflicting_stlm_dates_by_corp: conflictingDates } : {}),
+      warnings,
       ...(note ? { note } : {}),
       pivot,
-      markdown: renderMarkdown(companies, pivot),
+      markdown: [note ?? renderMarkdown(companies, pivot, showDates), ...warnings].join("\n\n"),
     };
   },
 });
