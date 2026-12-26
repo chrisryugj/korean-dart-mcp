@@ -218,7 +218,7 @@ export const insiderSignalTool = defineTool({
       strongestCluster,
       startYmd,
       endYmd,
-      partial: missing || (startYmd !== null && startYmd < coverageStart()),
+      partial: (startYmd ?? "") < coverageStart(),
     });
 
     return {

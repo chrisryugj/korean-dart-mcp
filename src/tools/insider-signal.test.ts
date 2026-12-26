@@ -31,9 +31,13 @@ it.each([
 });
 
 it("일부만 겹치는 기간은 집계하고 빈 구간을 알린다", async () => {
-  const r = await insider(recent, { start: "20240101", end: "20250430" });
-  expect(r.summary).toMatchObject({ reports_total: 1, signal: "neutral_or_mixed" });
-  expect(r.summary_text).toContain("최근 2년치 보고만 제공");
+  for (const period of [{ start: "20240101", end: "20250430" }, { end: "20250430" }]) {
+    const r = await insider(recent, period);
+    expect(r.summary).toMatchObject({ reports_total: 1, signal: "neutral_or_mixed" });
+    expect(r.summary_text).toContain("최근 2년치 보고만 제공");
+  }
+  // 겹치는 날이 며칠뿐이면 보고가 없어도 그 전은 모른다고 알린다
+  expect((await insider(recent, { end: "20241231" })).summary_text).toMatch(/변동 보고 없음\. DART 는 최근 2년치/);
 });
 
 it("DART 가 주는 기간에 보고가 없으면 없다고 한다", async () => {
@@ -41,7 +45,7 @@ it("DART 가 주는 기간에 보고가 없으면 없다고 한다", async () =>
   const r = await insider(recent, { start: "20250201", end: "20250331" });
   expect(r.summary.signal).toBe("neutral_or_mixed");
   expect(r.summary_text).toBe("시험회사: 20250201~20250331 임원·주요주주 변동 보고 없음.");
-  expect((await insider([])).summary_text).toMatch(/변동 보고 없음\.$/);
+  expect((await insider([])).summary_text).toContain("변동 보고 없음");
 });
 
 it("최강 클러스터는 최근 매수 분기가 아니라 가장 크게 기운 분기다", async () => {
