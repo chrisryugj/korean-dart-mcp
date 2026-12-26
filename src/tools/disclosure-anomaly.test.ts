@@ -54,6 +54,19 @@ describe("disclosure_anomaly 감사인", () => {
     expect(r.summary_text).toContain("감사인 2회 교체 (가 → 나 → 가)");
   });
 
+  it("연결만 비적정이어도 놓치지 않고, 전기 의견은 올해로 세지 않는다", async () => {
+    const r = await run({
+      2023: [row("제10기 (당기)", "가"), row("제10기 (당기)", "가", "한정"), row("제9기 (전기)", "가")],
+      2024: [row("제11기 (당기)", "가", "적 정", "해 당사항 없음"), row("제10기 (전기)", "가", "한정")],
+    });
+    expect(r.audit_timeline).toMatchObject([
+      { opinion: null },
+      { opinion: "한정" },
+      { opinion: "적 정", emphasis: null },
+    ]);
+    expect(r.stats.non_clean_opinions ?? r.flags[0].evidence.length).toBe(1);
+  });
+
   it('값이 "-" 인 해는 감사인으로 보지 않는다', async () => {
     const r = await run({ 2023: [row("제55기", "한영회계법인")], 2024: [{ bsns_year: "-", adtor: "-" }] });
     expect(r.stats).toMatchObject({ auditor_changes: 0, unique_auditors: ["한영회계법인"] });
@@ -64,7 +77,7 @@ describe("isNonCleanOpinion", () => {
   it.each(["부적정", "부적정의견", "비적정", "한정", "의견거절", "Qualified", "Adverse opinion"])("%s", (o) => {
     expect(isNonCleanOpinion(o)).toBe(true);
   });
-  it.each([null, "적정", "적정의견", "Unqualified"])("%s 는 적정으로 본다", (o) => {
+  it.each([null, "적정", "적 정", "적정의견", "Unqualified"])("%s 는 적정으로 본다", (o) => {
     expect(isNonCleanOpinion(o)).toBe(false);
   });
 });
