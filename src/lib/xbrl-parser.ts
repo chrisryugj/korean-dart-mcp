@@ -13,7 +13,8 @@
  *
  * DART role 코드:
  *   D210=BS, D310=IS, D410=CI, D520=SE(자본변동), D610=CF.
- *   접미 00=연결, 05=별도. D8xxxxx 는 주석/공시.
+ *   손익과 포괄손익을 한 표로 낸 회사는 D310 없이 D431·D432 만 있다.
+ *   마지막 자리 0=연결, 5=별도. D8xxxxx 는 주석/공시.
  */
 
 import { DOMParser } from "@xmldom/xmldom";
@@ -211,6 +212,8 @@ export interface Statements {
     CF?: StatementTable;
   };
   validations?: CalcViolation[];
+  /** 하위 항목이 모두 있어 실제로 대조한 합계 수. 0 이면 validations 가 비어도 "일치" 가 아니다. */
+  validation_count?: number;
 }
 
 // ── ZIP extraction ─────────────────────────────────────
@@ -381,26 +384,24 @@ export function parseLabels(xml: string): Map<string, string> {
 
 // ── Linkbase (presentation / calculation) ──────────────
 
-// DART role URI 패턴:
-//   일반: role-D{major}{3digits}{suffix2}    예: role-D210000 → major=2(BS), suffix=00(연결)
-//   금융/보험: role-DX{major}{3digits}{suffix2}  예: role-DX220000 → major=2(BS)
-// major: 2=BS, 3=IS, 4=CI, 5=SE, 6=CF. suffix: 00=consolidated, 05=separate.
-const ROLE_RE = /role-DX?(\d)\d{3}(\d\d)/;
+// DART role URI 패턴: role-D{업종}{major}{4digits}{연결여부}
+//   일반: role-D210000   금융지주·카드: role-DX220000   은행: role-DB220000
+//   증권: role-DS220000  보험: role-DI220000            단일 포괄손익: role-D431410
+// major: 2=BS, 3=IS, 4=CI, 5=SE, 6=CF. 마지막 자리: 0=consolidated, 5=separate.
+const ROLE_RE = /role-D[A-Z]*(\d)\d{4}([05])(?!\d)/;
 
 /** role URI → {statementType, fs_div}. 주석(D8xx)·자본변동(D52)은 제외 시 null 반환됨. */
 export function classifyRole(roleUri: string): RoleInfo {
   const m = ROLE_RE.exec(roleUri);
   if (!m) return { roleUri, statementType: null, fs_div: null };
-  const [, major, suffix] = m;
+  const [, major, last] = m;
   const statementType: RoleInfo["statementType"] =
     major === "2" ? "BS" :
     major === "3" ? "IS" :
     major === "4" ? "CI" :
     major === "5" ? "SE" :
     major === "6" ? "CF" : null;
-  const fs_div: RoleInfo["fs_div"] =
-    suffix === "00" ? "consolidated" :
-    suffix === "05" ? "separate" : null;
+  const fs_div: RoleInfo["fs_div"] = last === "0" ? "consolidated" : "separate";
   return { roleUri, statementType, fs_div };
 }
 
@@ -702,29 +703,39 @@ export function buildStatementsFull(
   }
 
   // calculation linkbase 검증 — 5원 이상 && 0.1% 이상 차이만 보고 (부동소수 잡음 제거)
-  const validations = validateCalculations(data, idx, opts.fs_div);
+  const { violations, checked } = validateCalculations(data, idx, opts.fs_div);
 
-  return { periods, fs_div: opts.fs_div, mode: "full", statements, validations };
+  return {
+    periods,
+    fs_div: opts.fs_div,
+    mode: "full",
+    statements,
+    validations: violations,
+    validation_count: checked,
+  };
 }
 
 function validateCalculations(
   data: XbrlData,
   idx: ReturnType<typeof indexCoreFacts>,
   fs_div: "consolidated" | "separate",
-): CalcViolation[] {
-  if (!data.taxonomy) return [];
+): { violations: CalcViolation[]; checked: number } {
   const out: CalcViolation[] = [];
-  const byParent = new Map<string, CalcRelation[]>();
-  for (const rc of data.taxonomy.calculations) {
+  let checked = 0;
+  // 같은 합계가 여러 표에 나온다(당기순이익은 손익·자본변동·현금흐름표). 표마다 따로 더해야
+  // 하위 항목이 겹쳐 더해지지 않는다.
+  const byParent = new Map<string, { parent: string; rels: CalcRelation[] }>();
+  for (const rc of data.taxonomy?.calculations ?? []) {
     if (rc.info.fs_div !== fs_div) continue;
     for (const rel of rc.relations) {
-      let list = byParent.get(rel.parent);
-      if (!list) { list = []; byParent.set(rel.parent, list); }
-      list.push(rel);
+      const key = `${rc.info.roleUri} ${rel.parent}`;
+      let group = byParent.get(key);
+      if (!group) { group = { parent: rel.parent, rels: [] }; byParent.set(key, group); }
+      group.rels.push(rel);
     }
   }
   const periods: ("current" | "prior" | "priorPrior")[] = ["current", "prior", "priorPrior"];
-  for (const [parent, rels] of byParent) {
+  for (const { parent, rels } of byParent.values()) {
     const pv = idx.get(parent);
     if (!pv) continue;
     for (const period of periods) {
@@ -739,6 +750,7 @@ function validateCalculations(
         expected += v * r.weight;
       }
       if (missing > 0) continue; // 하위 중 일부 결측 → 검증 스킵
+      checked++;
       const diff = actual - expected;
       const absActual = Math.abs(actual);
       if (Math.abs(diff) < 5) continue;
@@ -754,7 +766,7 @@ function validateCalculations(
       });
     }
   }
-  return out;
+  return { violations: out, checked };
 }
 
 // ── Markdown rendering ─────────────────────────────────
@@ -781,8 +793,9 @@ function renderTable(title: string, table: StatementTable, periods: Statements["
   return lines.join("\n");
 }
 
-function renderValidations(vs: CalcViolation[]): string {
-  if (vs.length === 0) return "## 계산 검증\n\n✅ 모든 합계 일치 (calculation linkbase 기준).";
+function renderValidations(vs: CalcViolation[], checked: number): string {
+  if (checked === 0) return "## 계산 검증\n\n대조할 수 있는 합계가 없습니다 (calculation linkbase 기준).";
+  if (vs.length === 0) return `## 계산 검증\n\n✅ 합계 ${checked}건 모두 일치 (calculation linkbase 기준).`;
   const lines: string[] = ["## 계산 검증", "", `⚠️ ${vs.length}건 불일치 (0.1% 또는 5원 초과).`, ""];
   lines.push("| 계정 | 기간 | 기재값 | 합산기대값 | 차이 | 비율 |");
   lines.push("| --- | --- | ---: | ---: | ---: | ---: |");
@@ -809,6 +822,6 @@ export function renderMarkdown(st: Statements): string {
     parts.push(renderTable("손익계산서 (IS)", st.statements.IS, st.periods), "");
   if (st.statements.CF)
     parts.push(renderTable("현금흐름표 (CF)", st.statements.CF, st.periods), "");
-  if (st.validations) parts.push(renderValidations(st.validations), "");
+  if (st.validations) parts.push(renderValidations(st.validations, st.validation_count ?? 0), "");
   return parts.join("\n");
 }
