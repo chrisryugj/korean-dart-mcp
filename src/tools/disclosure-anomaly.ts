@@ -212,7 +212,7 @@ export const disclosureAnomalyTool = defineTool({
     }
 
     if (auditor_changes >= 1) {
-      const pts = auditor_changes >= 2 ? 30 : 20;
+      const pts = auditor_changes >= 2 ? 30 : 10; // 한 번은 주기적 지정일 수 있어 그것만으로 관찰(15점)에 들지 않게 한다
       flags.push({
         flag: "auditor_change",
         points: pts,

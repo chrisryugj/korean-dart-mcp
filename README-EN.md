@@ -148,9 +148,9 @@ Buffett's *"is management buying with their own money?"* quantified in one call.
 → `disclosure_anomaly(corp="카카오")`
 
 ```
-Kakao (2023-12 ~ 2026-12): ⚠️ WARNING, score 60/100
+Kakao (2023-12 ~ 2026-12): ⚠️ WARNING, score 50/100
 - Amendment filings 174/580 (30.0%)        ← over 20% threshold, +30 pts
-- Auditor changed once (Samil → Samjong)   ← +20 pts; may be a mandatory rotation
+- Auditor changed once (Samil → Samjong)   ← +10 pts; may be a mandatory rotation
 - Capital stress filings: 18                ← +10 pts
 - verdict: warning
 ```

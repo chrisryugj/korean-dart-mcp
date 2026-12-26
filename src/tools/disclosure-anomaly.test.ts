@@ -39,7 +39,8 @@ describe("disclosure_anomaly 감사인", () => {
       2024: [row("제56기 (당기)", "삼정회계법인")],
     });
     expect(r.stats).toMatchObject({ auditor_changes: 1, unique_auditors: ["안진회계법인", "삼정회계법인"] });
-    expect(r.flags).toMatchObject([{ flag: "auditor_change", points: 20 }]);
+    expect(r.flags).toMatchObject([{ flag: "auditor_change", points: 10 }]);
+    expect(r).toMatchObject({ score: 10, verdict: "clean" }); // 주기적 지정일 수 있어 한 번 바뀐 것만으로는 관찰(15점)에 들지 않는다
     expect(r.audit_timeline.map((a: any) => a.emphasis)).toEqual([null, "계속기업 관련 중요한 불확실성", null]);
   });
 
@@ -57,6 +58,7 @@ describe("disclosure_anomaly 감사인", () => {
   it("바꿨다가 되돌아온 감사인도 두 번 교체로 센다", async () => {
     const r = await run({ 2022: [row("1기", "가")], 2023: [row("2기", "나")], 2024: [row("3기", "가")] });
     expect(r.stats.auditor_changes).toBe(2);
+    expect(r.flags).toMatchObject([{ flag: "auditor_change", points: 30 }]);
     expect(r.summary_text).toContain("감사인 2회 교체 (가 → 나 → 가)");
   });
 
