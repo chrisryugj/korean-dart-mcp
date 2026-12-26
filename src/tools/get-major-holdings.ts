@@ -20,7 +20,7 @@ const Input = z.object({
   start: z
     .string()
     .optional()
-    .describe("기간 시작 (YYYY-MM-DD / YYYYMMDD). 미지정 시 최근 3년."),
+    .describe("기간 시작 (YYYY-MM-DD / YYYYMMDD). 미지정 시 제공되는 전부(최근 2년)."),
   end: z
     .string()
     .optional()
@@ -67,7 +67,7 @@ export const getMajorHoldingsTool = defineTool({
   name: "get_major_holdings",
   description:
     "지분공시 2종 합성 조회: 대량보유(5%룰) + 임원·주요주주 본인 소유. " +
-    "내부자·외부 대주주 지분 이력을 한 번에 스냅샷. DART 는 최근 약 2년치만 제공 (data_from 부터).",
+    "내부자·외부 대주주 지분 이력을 한 번에 스냅샷. DART 는 최근 2년치만 제공하므로, 그 전이 빈 것은 보고가 없다는 뜻이 아님.",
   input: Input,
   handler: async (ctx, args) => {
     const record = resolveCorp(ctx.resolver, args.corp);
@@ -104,8 +104,6 @@ export const getMajorHoldingsTool = defineTool({
             kind,
             status: raw.status,
             total_count: all.length,
-            // DART 는 기간을 받지 않고 최근 약 2년치만 준다. 이 날짜 전이 빈 것은 "보고 없음" 이 아니다.
-            data_from: all.map((it) => normalizeRcept(it.rcept_dt)).filter((d) => d !== null).sort()[0] ?? null,
             filtered_count: filtered.length,
             count: items.length,
             truncated: filtered.length > args.limit,

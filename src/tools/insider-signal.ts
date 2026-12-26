@@ -78,6 +78,12 @@ function quarterOf(yyyymmdd: string): string {
   return `${y}Q${q}`;
 }
 
+/** elestock 은 기간을 받지 않고 오늘부터 2년 전까지의 접수분만 준다. 그 첫날(YYYYMMDD). */
+function coverageStart(): string {
+  const d = new Date();
+  return `${d.getFullYear() - 2}${String(d.getMonth() + 1).padStart(2, "0")}${String(d.getDate()).padStart(2, "0")}`;
+}
+
 export const insiderSignalTool = defineTool({
   name: "insider_signal",
   description:
@@ -109,10 +115,8 @@ export const insiderSignalTool = defineTool({
       })
       .map(({ it, ymd }) => ({ ...it, rcept_dt: ymd as string }));
 
-    // elestock 은 기간을 받지 않고 최근 약 2년치만 준다. 그보다 앞선 기간이 빈 것은 "보고 없음" 이 아니다.
-    const dataFrom = all.map((it) => normalizeRcept(it.rcept_dt)).filter((d) => d !== null).sort()[0] ?? null;
-    const uncovered = dataFrom !== null && (startYmd ?? "") < dataFrom;
-    const missing = uncovered && filtered.length === 0;
+    // 조회 기간이 통째로 2년보다 앞서면 "보고 없음" 이 아니라 알 수 없는 것이다.
+    const missing = filtered.length === 0 && endYmd !== null && endYmd < coverageStart();
 
     // 집계
     let buyCount = 0; // 매수(증가) 건수
@@ -214,13 +218,12 @@ export const insiderSignalTool = defineTool({
       strongestCluster,
       startYmd,
       endYmd,
-      dataFrom: startYmd && uncovered ? dataFrom : null,
+      partial: missing || (startYmd !== null && startYmd < coverageStart()),
     });
 
     return {
       resolved: record,
       period: { start: startYmd, end: endYmd },
-      data_from: dataFrom,
       cluster_threshold: args.cluster_threshold,
       summary_text,
       summary: {
@@ -251,15 +254,15 @@ function buildInsiderSummary(p: {
   strongestCluster: { quarter: string; buyers: number; sellers: number; net_change: number } | null;
   startYmd: string | null;
   endYmd: string | null;
-  dataFrom: string | null; // 조회 기간이 DART 가 주는 자료보다 앞설 때만
+  partial: boolean; // 조회 기간이 DART 가 주는 2년보다 앞섬
 }): string {
   const periodStr =
     p.startYmd || p.endYmd
       ? `${p.startYmd ?? "처음"}~${p.endYmd ?? "현재"}`
       : "전체 보고 기간";
-  const coverage = p.dataFrom ? ` DART 는 ${p.dataFrom} 이후 보고만 제공하므로 그 전은 알 수 없음.` : "";
-  if (p.reports === 0 && coverage) return `${p.corpName}: ${periodStr} 자료 없음.${coverage}`;
-  if (p.reports === 0) return `${p.corpName}: ${periodStr} 임원·주요주주 변동 보고 없음.`;
+  const coverage = p.partial ? " DART 는 최근 2년치 보고만 제공하므로 그 전은 알 수 없음." : "";
+  if (p.signal === "no_data") return `${p.corpName}: ${periodStr} 자료 없음.${coverage}`;
+  if (p.reports === 0) return `${p.corpName}: ${periodStr} 임원·주요주주 변동 보고 없음.${coverage}`;
 
   const netStr =
     p.netChange === 0

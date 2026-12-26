@@ -1,6 +1,5 @@
-import { expect, it } from "vitest";
+import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import type { ToolCtx } from "./_helpers.js";
-import { getMajorHoldingsTool } from "./get-major-holdings.js";
 import { insiderSignalTool } from "./insider-signal.js";
 
 const report = (rcept_dt: string, repror: string, change: string) => ({
@@ -16,32 +15,33 @@ const ctx = (list: object[]) =>
 const insider = (list: object[], args: object = {}) =>
   insiderSignalTool.handler({ corp: "시험회사", ...args }, ctx(list)) as Promise<any>;
 
-// 2026-12-26 삼성전자 elestock 은 3,403건이고 가장 이른 접수일이 2025-01-06 이다.
-const recent = [report("2025-01-06", "가", "-1,000"), report("2026-12-15", "나", "50")];
+// 2026-12-26 에 12개사로 확인했다. 2024-12-24 접수분까지는 오지 않고 2024-12-27 접수분부터 온다.
+beforeAll(() => void vi.useFakeTimers({ now: new Date("2026-12-26T12:00:00"), toFake: ["Date"] }));
+afterAll(() => void vi.useRealTimers());
+const recent = [report("2025-04-15", "가", "-1,000"), report("2026-12-15", "나", "50")];
 
-it("DART 가 주지 않는 기간을 '보고 없음' 으로 단정하지 않는다", async () => {
-  const r = await insider(recent, { start: "20240101", end: "20241231" });
-  expect(r).toMatchObject({ data_from: "20250106", summary: { reports_total: 0, signal: "no_data" } });
-  expect(r.summary_text).not.toContain("변동 보고 없음");
-  expect(r.summary_text).toContain("20250106 이후 보고만 제공");
-  const h = (await getMajorHoldingsTool.handler(
-    { corp: "시험회사", start: "20240101", end: "20241231", include: ["elestock"] },
-    ctx(recent),
-  )) as any;
-  expect(h.results[0]).toMatchObject({ total_count: 2, filtered_count: 0, data_from: "20250106" });
+it.each([
+  ["지난 기간", recent, { start: "20240101", end: "20241130" }],
+  ["종료일만 지정", recent, { end: "20241130" }],
+  ["최근 2년 보고가 없는 회사", [], { start: "20240101", end: "20241130" }],
+])("DART 가 주지 않는 기간을 '보고 없음' 으로 단정하지 않는다: %s", async (_name, list, period) => {
+  const r = await insider(list, period);
+  expect(r.summary).toMatchObject({ reports_total: 0, signal: "no_data" });
+  expect(r.summary_text).toMatch(/자료 없음\. DART 는 최근 2년치 보고만 제공/);
 });
 
 it("일부만 겹치는 기간은 집계하고 빈 구간을 알린다", async () => {
-  const r = await insider(recent, { start: "20240101", end: "20250131" });
+  const r = await insider(recent, { start: "20240101", end: "20250430" });
   expect(r.summary).toMatchObject({ reports_total: 1, signal: "neutral_or_mixed" });
-  expect(r.summary_text).toContain("20250106 이후 보고만 제공");
+  expect(r.summary_text).toContain("최근 2년치 보고만 제공");
 });
 
-it("자료가 있는 기간에 보고가 없으면 없다고 한다", async () => {
-  const r = await insider(recent, { start: "20250601", end: "20250630" });
+it("DART 가 주는 기간에 보고가 없으면 없다고 한다", async () => {
+  // 회사의 첫 보고일(4월 15일)보다 앞이어도 2년 안이면 정말로 없는 것이다.
+  const r = await insider(recent, { start: "20250201", end: "20250331" });
   expect(r.summary.signal).toBe("neutral_or_mixed");
-  expect(r.summary_text).toContain("변동 보고 없음");
-  expect((await insider([])).summary_text).toContain("변동 보고 없음");
+  expect(r.summary_text).toBe("시험회사: 20250201~20250331 임원·주요주주 변동 보고 없음.");
+  expect((await insider([])).summary_text).toMatch(/변동 보고 없음\.$/);
 });
 
 it("최강 클러스터는 최근 매수 분기가 아니라 가장 크게 기운 분기다", async () => {
