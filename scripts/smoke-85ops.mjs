@@ -13,7 +13,12 @@ import { getFinancialIndicatorsTool } from "../build/tools/get-financial-indicat
 const KEY = process.env.DART_API_KEY;
 if (!KEY) { console.error("DART_API_KEY 필요"); process.exit(1); }
 const client = new DartClient({ apiKey: KEY });
-const resolver = { resolve: (s) => ({ corp_code: /^\d{8}$/.test(s) ? s : "00126380", corp_name: s }) };
+// 다중사 요청이 단일사로 합쳐지지 않도록 두 표본의 법인코드를 구분한다.
+const sampleCodes = new Map([["삼성전자", "00126380"], ["SK하이닉스", "00164779"]]);
+const resolver = { resolve: (s) => {
+  const corp_code = /^\d{8}$/.test(s) ? s : sampleCodes.get(s);
+  return corp_code ? { corp_code, corp_name: s } : undefined;
+} };
 const ctx = { client, resolver };
 
 const C = "00126380";           // 삼성전자
@@ -118,14 +123,14 @@ const run = async () => {
   }
   try {
     const fi = await getFinancialIndicatorsTool.handler({ corps:["삼성전자"], bsns_year:"2023", reprt:"annual", category:"all" }, ctx);
-    console.log(`  get_financial_indicators(삼성,2023,all) → endpoint=${fi.endpoint} 지표=${fi.indicator_count}개`);
+    console.log(`  get_financial_indicators(삼성,2023,all) → endpoint=${fi.endpoint} 지표=${fi.indicator_rows}개`);
     console.log(`     분류별: ${fi.statuses.map(s=>`${s.category}:${s.count}`).join(", ")}`);
-    const sample = fi.indicators.slice(0,4).map(i=>`${i.idx_nm}=${i.idx_val}`).join(" | ");
+    const sample = fi.pivot.slice(0,4).map(i=>`${i.idx_nm}=${i.values[fi.companies[0].corp_code] ?? "-"}`).join(" | ");
     console.log(`     샘플: ${sample}`);
   } catch(e){ console.log(`  get_financial_indicators ERR ${e.message}`);}
   try {
     const fi2 = await getFinancialIndicatorsTool.handler({ corps:["삼성전자","SK하이닉스"], bsns_year:"2023", reprt:"annual", category:"stability" }, ctx);
-    console.log(`  get_financial_indicators(다중,안정성) → endpoint=${fi2.endpoint} 지표=${fi2.indicator_count}개`);
+    console.log(`  get_financial_indicators(다중,안정성) → endpoint=${fi2.endpoint} 지표=${fi2.indicator_rows}개`);
   } catch(e){ console.log(`  get_financial_indicators(다중) ERR ${e.message}`);}
   console.log("\nDONE");
 };
