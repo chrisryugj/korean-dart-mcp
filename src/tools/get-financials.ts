@@ -53,7 +53,7 @@ const Input = z
       .array(z.enum(["BS", "IS", "CF", "CIS", "SCE"]))
       .optional()
       .describe(
-        "scope=full 시 재무제표 종류 필터 (미지정 시 BS+IS — 기본 응답 사이즈 ~70% 절감). " +
+        "scope=full 시 재무제표 종류 필터 (미지정 시 BS+IS, 손익을 포괄손익계산서 하나로 낸 회사는 BS+CIS — 기본 응답 사이즈 ~70% 절감). " +
           "BS=재무상태표, IS=손익계산서, CF=현금흐름표, CIS=포괄손익계산서, SCE=자본변동표. " +
           "전체 받으려면 [\"BS\",\"IS\",\"CF\",\"CIS\",\"SCE\"] 명시.",
       ),
@@ -90,7 +90,9 @@ export const getFinancialsTool = defineTool({
         throw new Error(`DART 응답 오류 [${raw.status}]: ${raw.message}`);
       }
       const allItems = raw.list ?? [];
-      const filterDivs: ReadonlyArray<string> = args.sj_div ?? ["BS", "IS"];
+      // 카카오·SK하이닉스·은행처럼 IS 없이 CIS 만 내는 회사는 CIS 가 손익계산서다.
+      const income = allItems.some((it) => it.sj_div === "IS") ? "IS" : "CIS";
+      const filterDivs: ReadonlyArray<string> = args.sj_div ?? ["BS", income];
       const filterSet = new Set<string>(filterDivs);
       const items = allItems.filter((it) => filterSet.has(String(it.sj_div)));
       return {
