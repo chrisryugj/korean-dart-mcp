@@ -12,7 +12,7 @@
         "source": "github",
         "repo": "chrisryugj/korean-dart-mcp"
       },
-      "description": "OpenDART 83개 API → 15개 MCP 도구. 공시·재무·XBRL + 내부자 시그널·회계 리스크·버핏 체크리스트 + HWP/PDF 첨부 마크다운",
+      "description": "OpenDART 18개 MCP 도구. 공시·재무·XBRL + 내부자 시그널·회계 리스크·버핏 체크리스트 + HWP/PDF 첨부 마크다운",
       "version": "0.9.1",
       "author": {
         "name": "Chris"

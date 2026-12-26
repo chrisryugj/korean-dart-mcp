@@ -1,5 +1,5 @@
 /**
- * DART MCP 도구 레지스트리 — 15개
+ * DART MCP 도구 레지스트리
  *
  * v0.7.0 통폐합:
  *   - get_financials 가 get_full_financials 흡수 (scope: summary/full)
@@ -33,8 +33,6 @@ export type ToolContext = ToolCtx;
 export type ToolDefinition = ToolDef;
 
 /**
- * 15개 도구.
- *
  *  기본 조회 (7):
  *   [x]  1. resolve_corp_code
  *   [x]  2. search_disclosures            (preset + all_pages 병렬 통합)
@@ -56,7 +54,12 @@ export type ToolDefinition = ToolDef;
  *   [x] 14. buffett_quality_snapshot      (corps 배열 → 1개=snapshot / 2+=compare)
  *
  *  원문 분석 (1):
- *   [x] 15. get_attachments               (kordoc + ZIP 재귀)
+ *   [x] 15. get_attachments               (kordoc + ZIP)
+ *
+ *  증권신고서·재무지표·개별 API (3):
+ *   [x] 16. get_securities_filing
+ *   [x] 17. get_financial_indicators
+ *   [x] 18. dart_raw
  */
 export const TOOL_REGISTRY: ToolDef[] = [
   resolveCorpCodeTool,

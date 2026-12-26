@@ -1,7 +1,7 @@
 {
   "name": "korean-dart",
   "version": "0.9.1",
-  "description": "OpenDART 83개 API → 15개 MCP 도구. 금융감독원 전자공시(DART) 기반 AI 리서치 — 공시 검색·재무·XBRL + 버핏 애널리스트 프레임(insider_signal · disclosure_anomaly · buffett_quality_snapshot) + HWP/PDF 첨부 마크다운화",
+  "description": "OpenDART 18개 MCP 도구. 금융감독원 전자공시(DART) 기반 AI 리서치 — 공시 검색·재무·XBRL + 버핏 애널리스트 프레임(insider_signal · disclosure_anomaly · buffett_quality_snapshot) + HWP/PDF 첨부 마크다운화",
   "author": {
     "name": "Chris",
     "email": "ryuseungin@gmail.com",

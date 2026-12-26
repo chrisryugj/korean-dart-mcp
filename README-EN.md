@@ -1,6 +1,6 @@
 # Korean DART MCP
 
-**83 OpenDART APIs packed into 15 MCP tools.** Disclosure search, financial statements, shareholder structure, XBRL, **analyst frames (insider signals, governance risk scoring, Buffett-grade quality checklists)**, and **HWP/PDF attachment-to-markdown conversion** — all usable directly from any AI assistant.
+**18 MCP tools for OpenDART.** Disclosure search, financial statements, shareholder structure, XBRL, **analyst frames (insider signals, governance risk scoring, Buffett-grade quality checklists)**, and **HWP/PDF attachment-to-markdown conversion** — all usable directly from any AI assistant.
 
 [![npm version](https://img.shields.io/npm/v/korean-dart-mcp.svg)](https://www.npmjs.com/package/korean-dart-mcp)
 [![MCP 1.27](https://img.shields.io/badge/MCP-1.27-blue)](https://modelcontextprotocol.io)
@@ -293,7 +293,9 @@ Headings and tables preserved.
 
 ## How this compares to existing DART tooling
 
-Ecosystem survey (as of 2026-04-18):
+Ecosystem survey (as of 2026-04-18)
+
+> The comparison below covers the 15 tools available at the time of the survey. The current set of 18 also covers securities filings, financial indicators and direct API calls.
 
 | Feature | OpenDartReader (438⭐, Python) | dart-fss (364⭐, Python) | hypn4/opendart-fss-mcp (85 tools) | RealYoungk/opendart-mcp (83 tools) | **korean-dart-mcp (15 tools)** |
 |---|:---:|:---:|:---:|:---:|:---:|
@@ -317,7 +319,7 @@ Ecosystem survey (as of 2026-04-18):
 
 ### Honest limitations
 
-- **1:1 endpoint coverage is wider on hypn4 (85 tools) and RealYoungk (83 tools)** — if you need a rare endpoint directly, those are better choices. This project compresses 83→15, so rare endpoints outside common combinations aren't exposed.
+- For an endpoint without a dedicated tool, use `dart_raw` and supply the OpenDART operation name and its parameters.
 - The Korean DART MCP space is still tiny (max 9⭐ as of 2026-04).
 
 ---
@@ -417,7 +419,7 @@ configuration file for the client you select. Restart that client after setup.
 /plugin install korean-dart
 ```
 
-Prompts for the OpenDART key once. 15 DART tools are live after that.
+Prompts for the OpenDART key once. 18 DART tools are live after that.
 
 ---
 
@@ -452,7 +454,7 @@ Prompts for the OpenDART key once. 15 DART tools are live after that.
 }
 ```
 
-Restart the app. The 15 DART tools are now live.
+Restart the app. The 18 DART tools are now live.
 
 > If you already have other MCP servers configured, just add the `"korean-dart": { ... }` entry inside `"mcpServers"`.
 
@@ -525,7 +527,7 @@ On first run, the server downloads OpenDART's **full company dump (~116,000 entr
 
 ---
 
-## Tool catalog (15 tools)
+## Tool catalog (18 tools)
 
 ### Basic query (7)
 | Tool | Purpose |
@@ -558,11 +560,18 @@ On first run, the server downloads OpenDART's **full company dump (~116,000 entr
 |---|---|
 | `get_attachments` | Attachment HWP / HWPX / PDF / DOCX / XLSX → markdown ([kordoc](https://github.com/chrisryugj/kordoc)) + recursive ZIP parsing |
 
+### Securities filings, financial indicators and direct API calls (3)
+| Tool | Purpose |
+|---|---|
+| `get_securities_filing` | Select one of six filing types with `filing_type` and a filing date range with `begin` and `end`. |
+| `get_financial_indicators` | Compare one or more companies in `corps`. Use `category="all"` for profitability, stability, growth and activity. |
+| `dart_raw` | Supply an `operation` without a file extension and string values in `params`. With `binary=true`, the tool reports the byte count and whether the response is a ZIP file. |
+
 ---
 
 ## Key features
 
-- **83 APIs → 15 tools** — OpenDART's full surface (disclosures / financials / holdings / material events / periodic reports / XBRL) compressed via enums. LLM context: 8–10k → 6–8k tokens.
+- **18 MCP tools** cover disclosures, financial statements, ownership, periodic reports and XBRL. See the [tool registry](src/tools/index.ts) for the complete list.
 - **Automatic company resolution** — "Samsung Electronics" / "005930" / "00126380" all work (SQLite FTS preload, 24h TTL).
 - **Analyst frames on top of raw tables** — signal / score / checklist layers so an AI agent can narrate immediately.
 - **HWP/PDF to markdown** — [kordoc](https://github.com/chrisryugj/kordoc) engine. Full report body becomes LLM-readable (2.2MB PDF → 3.7s).
