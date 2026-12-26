@@ -69,8 +69,9 @@ type Cell = {
   value: string; amount: string; date: string | null; missingDate: boolean;
   name: string; basis: string; currency: string;
 };
-/** blank 는 DART 가 값 없이 보낸 회사와 결산일. 삼성전자도 이자보상배율 같은 지표는 idx_val 없이 온다 */
-type Indicator = { code: string; name: string; cells: Map<string, Cell | null>; blank: Map<string, string | null> };
+/** 값 없이 온 행도 회사별로 명시된 결산일과 재무제표 기준을 모은다. */
+type Blank = { dates: Set<string>; bases: Set<string> };
+type Indicator = { code: string; name: string; cells: Map<string, Cell | null>; blank: Map<string, Blank> };
 
 function collectCategory(
   category: string, response: unknown, failure: string | null, requested: Set<string>, year: string, report: string,
@@ -130,12 +131,15 @@ function collectCategory(
       group = { code, name, cells: new Map(), blank: new Map() };
       groups.set(key, group);
     }
+    const basis = field(row.fs_div).toUpperCase();
     if (amount === null) {
-      group.blank.set(company, date);
+      const entry = group.blank.get(company) ?? { dates: new Set<string>(), bases: new Set<string>() };
+      if (date) entry.dates.add(date);
+      if (basis) entry.bases.add(basis);
+      group.blank.set(company, entry);
       continue;
     }
     // 연결·별도와 통화는 응답에 명시된 경우에만 같은 칸의 다른 행과 대조한다.
-    const basis = field(row.fs_div).toUpperCase();
     const currency = field(row.currency).toUpperCase();
     const prior = group.cells.get(company);
     if (prior === undefined) group.cells.set(company, { value, amount, date, missingDate: !date, name, basis, currency });
@@ -186,10 +190,12 @@ function collectCategory(
       seen.add(company);
       count++;
     }
-    for (const [company, date] of group.blank) {
+    for (const [company, entry] of group.blank) {
       if (group.cells.has(company)) continue;
       values[company] = null;
-      dates[company] = date;
+      // 중복된 빈칸에서 서로 다른 정보가 온 항목만 미확인으로 남긴다.
+      dates[company] = entry.dates.size === 1 ? [...entry.dates][0] : null;
+      if (entry.bases.size === 1) bases[company] = [...entry.bases][0];
       blanks++;
     }
     const unique = new Set(Object.values(dates));

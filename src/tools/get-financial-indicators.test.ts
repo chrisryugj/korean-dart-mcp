@@ -126,6 +126,40 @@ it("DART 가 값 없이 보낸 지표는 빈칸으로 남기고 조회가 불완
   expect((await run([{ ...bare }, { ...bare, idx_val: "3" }])).pivot[0].values).toEqual({ [a]: "3" });
 });
 
+it("두 회사 모두 연결 기준이면 한 회사의 지표값이 비어도 기준과 결산일을 보존한다", async () => {
+  const r = await run([
+    { ...row, fs_div: "CFS" }, { ...row, corp_code: b, idx_val: null, fs_div: " cfs " },
+  ], { corps: [a, b] });
+  expect(r).toMatchObject({
+    incomplete: false, warnings: [], data_points: 1,
+    statuses: [{ outcome: "ok", no_value_count: 1, missing_cell_count: 0, missing_corp_codes: [b] }],
+    pivot: [{ values: { [a]: row.idx_val, [b]: null }, fs_div_by_corp: { [a]: "CFS", [b]: "CFS" },
+      stlm_dt: row.stlm_dt, stlm_dt_by_corp: { [a]: row.stlm_dt, [b]: row.stlm_dt } }],
+  });
+});
+
+it("빈칸의 중복 정보가 충돌하면 순서와 무관하게 미확인으로 남기고 실제 값이 있으면 우선한다", async () => {
+  const first = { ...row, fs_div: "CFS" };
+  const blank = { ...first, corp_code: b, idx_val: "-" };
+  const other = { ...blank, fs_div: "OFS", stlm_dt: "2024-09-30" };
+  const valid = { ...first, corp_code: b, idx_val: "0" };
+  for (const order of [[blank, other, other], [other, other, blank]]) {
+    const r = await run([first, ...order], { corps: [a, b] });
+    expect(r).toMatchObject({ incomplete: true, data_points: 1,
+      statuses: [{ outcome: "partial", no_value_count: 1, conflict_count: 0 }],
+      pivot: [{ values: { [a]: row.idx_val, [b]: null }, stlm_dt: null, stlm_dt_by_corp: { [b]: null } }],
+    });
+    expect(r.pivot[0].fs_div_by_corp).toEqual({ [a]: "CFS" });
+    expect(r.warnings.join(" ")).toContain("재무제표 기준");
+    for (const rows of [[valid, ...order], [...order, valid]]) {
+      expect(await run([first, ...rows], { corps: [a, b] })).toMatchObject({
+        incomplete: false, warnings: [], data_points: 2, statuses: [{ outcome: "ok", no_value_count: 0 }],
+        pivot: [{ values: { [b]: "0" }, fs_div_by_corp: { [b]: "CFS" }, stlm_dt: row.stlm_dt }],
+      });
+    }
+  }
+});
+
 it("같은 셀의 동등한 표기는 한 번만 세고 다른 회사의 누락은 지표별로 센다", async () => {
   const second = { ...row, corp_code: b, idx_val: "0" };
   const r = await run([
