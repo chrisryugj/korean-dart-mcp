@@ -45,6 +45,7 @@ export interface CorpCodeResolverOptions {
 const DEFAULT_TTL_MS = 24 * 60 * 60 * 1000;
 const CORP_CODE_RE = /^\d{8}$/;
 const STOCK_CODE_RE = /^\d{6}$/;
+const MAX_MATCH_CODES = 50;
 
 // corp_code 전량 덤프는 현재 ~30MB 수준. 장기 성장 대비 300MB 상한 적용 (ZIP bomb 방어).
 const MAX_CORPCODE_ENTRY_BYTES = 300 * 1024 * 1024;
@@ -266,34 +267,33 @@ export class CorpCodeResolver {
     if (!k) return [];
 
     // 1. 한글 alias 우선: 영문등록 한국 상장사가 LIKE 매칭에서 누락되는 케이스 방어
-    const aliasCode = KOREAN_ALIAS[k];
-    let aliased: CorpRecord | undefined;
-    if (aliasCode) aliased = this.byCorpCode(aliasCode);
+    const aliased = this.byAlias(k);
 
     // 2. 일반 LIKE 검색. 동률 정렬 시 stock_code ASC 추가 (낮은 종목코드 = 오래된 대형사 휴리스틱).
-    const like = `%${k}%`;
+    const escaped = k.replace(/[!%_]/g, "!$&");
+    const like = `%${escaped}%`;
     const rows = db
       .prepare(
         `SELECT corp_code, corp_name, corp_eng_name, stock_code, modify_date
          FROM corps
-         WHERE corp_name LIKE ?
-            OR corp_eng_name LIKE ?
+         WHERE corp_name LIKE ? ESCAPE '!'
+            OR corp_eng_name LIKE ? ESCAPE '!'
          ORDER BY
            (stock_code IS NULL OR stock_code = '') ASC,
            CASE WHEN corp_name = ? THEN 0
-                WHEN corp_name LIKE ? THEN 1
+                WHEN corp_name LIKE ? ESCAPE '!' THEN 1
                 ELSE 2 END,
            length(corp_name) ASC,
            CASE WHEN stock_code IS NULL OR stock_code = '' THEN 1 ELSE 0 END,
            stock_code ASC
          LIMIT ?`,
       )
-      .all(like, like, k, `${k}%`, limit) as CorpRecord[];
+      .all(like, like, k, `${escaped}%`, limit) as CorpRecord[];
     const normalized = rows.map(normalize);
 
     // alias 결과를 1위로 prepend (중복 제거)
     if (aliased) {
-      const others = normalized.filter((r) => r.corp_code !== aliased!.corp_code);
+      const others = normalized.filter((r) => r.corp_code !== aliased.corp_code);
       return [aliased, ...others].slice(0, limit);
     }
     return normalized;
@@ -325,13 +325,42 @@ export class CorpCodeResolver {
    * 입력 문자열을 단일 corp_code 로 해석.
    *  - 8자리 숫자 → byCorpCode
    *  - 6자리 숫자 → byStockCode
-   *  - 그 외 → search() 상위 1건
+   *  - 한글 별칭 → 회사명·영문명 완전일치 → search() 상위 1건
    */
   resolve(input: string): CorpRecord | undefined {
     const s = input.trim();
     if (CORP_CODE_RE.test(s)) return this.byCorpCode(s);
     if (STOCK_CODE_RE.test(s)) return this.byStockCode(s);
+    const db = this.requireDb();
+    if (!s) return undefined;
+    const aliased = this.byAlias(s);
+    if (aliased) return aliased;
+
+    // 법인코드가 기본 키이므로 두 이름이 모두 일치해도 한 법인은 한 번만 센다.
+    // 전체 건수를 세지 않고 표시할 코드보다 한 건 더 조회해 추가 후보가 있는지 확인한다.
+    const exact = db
+      .prepare(
+        `SELECT corp_code, corp_name, corp_eng_name, stock_code, modify_date
+         FROM corps
+         WHERE corp_name = ? COLLATE NOCASE OR corp_eng_name = ? COLLATE NOCASE
+         ORDER BY corp_code LIMIT ?`,
+      )
+      .all(s, s, MAX_MATCH_CODES + 1) as CorpRecord[];
+    if (exact.length > 1) {
+      // 상장사 부분일치가 많으면 후보 검색 상한 밖에 있는 동명 법인도 있다.
+      const codes = exact.slice(0, MAX_MATCH_CODES).map((row) => row.corp_code).join(", ");
+      const more = exact.length > MAX_MATCH_CODES
+        ? `. 처음 ${MAX_MATCH_CODES}건만 표시했습니다. 후보가 더 있습니다.`
+        : "";
+      throw new Error(`이름이 일치하는 법인이 여러 곳입니다. 8자리 법인코드(corp_code)를 지정하세요. 일치 코드 ${codes}${more}`);
+    }
+    if (exact.length === 1) return normalize(exact[0]);
     return this.search(s, 1)[0];
+  }
+
+  private byAlias(name: string): CorpRecord | undefined {
+    const code = KOREAN_ALIAS[name];
+    return typeof code === "string" ? this.byCorpCode(code) : undefined;
   }
 
   private requireDb(): Database.Database {
