@@ -43,6 +43,12 @@ describe("disclosure_anomaly 감사인", () => {
     expect(r.audit_timeline.map((a: any) => a.emphasis)).toEqual([null, "계속기업 관련 중요한 불확실성", null]);
   });
 
+  it("감사인 교체에는 주기적 지정으로 바뀐 것일 수 있다는 안내를 붙인다", async () => {
+    const r = await run({ 2022: [row("1기", "가")], 2023: [row("2기", "나")] });
+    expect(r.flags[0]).toMatchObject({ flag: "auditor_change", note: expect.stringContaining("외부감사법 제11조제2항") });
+    expect(r.summary_text).toContain("주기적 지정");
+  });
+
   it("이름 안의 줄바꿈과 공백은 교체로 세지 않는다", async () => {
     const r = await run({ 2022: [row("제75기", "삼일\n회계법인")], 2023: [row("제76기", "삼일 회계법인")] });
     expect(r.stats.auditor_changes).toBe(0);

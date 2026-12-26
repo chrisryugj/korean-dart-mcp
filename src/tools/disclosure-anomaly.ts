@@ -80,6 +80,11 @@ function compact(s: string | null | undefined): string {
   return (s ?? "").replace(/\s+/g, "");
 }
 
+/** 감사인 교체가 회사의 선택이 아닐 수 있다는 안내. 이 응답만으로는 지정 교체인지 알 수 없다. */
+const AUDITOR_ROTATION_NOTE =
+  "주권상장법인은 6개 사업연도 연속으로 감사인을 자유선임하면 증권선물위원회가 지정한 감사인으로 바뀐다" +
+  "(외부감사법 제11조제2항, 주기적 지정). 교체만으로는 이상 징후가 아닐 수 있다.";
+
 /** "부적정"과 "비적정"에도 "적정"이 들어 있어 낱말만 찾으면 적정으로 읽힌다. */
 export function isNonCleanOpinion(opinion: string | null): boolean {
   return /[부비]적정|한정|거절|adverse|disclaimer|(?<!un)qualified/i.test(compact(opinion));
@@ -188,7 +193,7 @@ export const disclosureAnomalyTool = defineTool({
 
     // 3. 점수 계산 (0-100)
     let score = 0;
-    const flags: Array<{ flag: string; points: number; evidence: unknown }> = [];
+    const flags: Array<{ flag: string; points: number; evidence: unknown; note?: string }> = [];
 
     if (amendment_ratio > 0.2) {
       flags.push({
@@ -212,6 +217,7 @@ export const disclosureAnomalyTool = defineTool({
         flag: "auditor_change",
         points: pts,
         evidence: { changes: auditor_changes, timeline: auditTimeline },
+        note: AUDITOR_ROTATION_NOTE,
       });
       score += pts;
     }
@@ -318,7 +324,7 @@ function buildAnomalySummary(p: {
     );
   }
   if (p.stats.auditor_changes > 0) {
-    parts.push(`감사인 ${p.stats.auditor_changes}회 교체 (${p.auditors.join(" → ")})`);
+    parts.push(`감사인 ${p.stats.auditor_changes}회 교체 (${p.auditors.join(" → ")}): 주기적 지정에 따른 교체일 수 있음`);
   }
   if (p.stats.non_clean_opinions > 0) {
     parts.push(`비적정 감사의견 ${p.stats.non_clean_opinions}건`);
