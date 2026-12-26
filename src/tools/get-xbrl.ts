@@ -87,6 +87,7 @@ export const getXbrlTool = defineTool({
         periods: st.periods,
         statements: st.statements,
         validations: st.validations,
+        validation_count: st.validation_count,
         markdown: md,
         meta: {
           total_facts: data.facts.length,
