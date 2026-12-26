@@ -58,3 +58,14 @@ export function normalizeDate(input: string): string {
   }
   return digits;
 }
+
+/** 응답에 섞여 오는 세 가지 구분자만 허용하고 날짜의 자동 이월을 거부한다. */
+export function calendarDay(input: unknown): string | null {
+  if (typeof input !== "string") return null;
+  const parts = /^([0-9]{4})([-./]?)([0-9]{2})\2([0-9]{2})$/.exec(input.trim());
+  if (!parts || parts[1] === "0000") return null;
+  const iso = [parts[1], parts[3], parts[4]].join("-");
+  const d = new Date(iso + "T00:00:00Z");
+  return Number.isFinite(d.getTime()) && d.toISOString().slice(0, 10) === iso
+    ? parts[1] + parts[3] + parts[4] : null;
+}
