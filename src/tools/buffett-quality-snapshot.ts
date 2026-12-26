@@ -20,7 +20,7 @@ const Input = z.object({
     .max(10)
     .describe("회사 1~10개. 1개면 시계열+체크리스트, 2+면 비교+랭킹 추가"),
   years: z.number().int().min(3).max(15).default(10).describe("과거 N년 (기본 10)"),
-  end_year: z.number().int().min(2016).optional().describe("기준연도 (미지정=작년)"),
+  end_year: z.number().int().min(2016).optional().describe("기준연도 (미지정=작년, 작년 사업보고서가 조회되지 않으면 재작년)"),
   prefer_consolidated: z.boolean().default(true).describe("연결재무제표 우선"),
 });
 
@@ -164,12 +164,17 @@ async function computeSnapshot(
           bsns_year: String(year),
           reprt_code: "11011",
         });
-        return { base_year: year, items: raw.status === "000" ? raw.list ?? [] : [] };
+        return { base_year: year, status: raw.status, items: raw.status === "000" ? raw.list ?? [] : [] };
       } catch {
-        return { base_year: year, items: [] as AccountItem[] };
+        return { base_year: year, status: null, items: [] as AccountItem[] };
       }
     }),
   );
+
+  // 사업보고서는 결산 뒤 90일 안에 나온다. 1~3월에는 작년 것이 없어, 3년 묶음 전체(재작년 포함)가 빠진다.
+  if (endYearArg === undefined && responses[0].status === "013") {
+    return computeSnapshot(ctx, corp, years, endYear - 1, preferConsolidated);
+  }
 
   const byYear = new Map<number, YearMetrics>();
   for (const r of responses.sort((a, b) => a.base_year - b.base_year)) {
@@ -316,6 +321,7 @@ export const buffettQualitySnapshotTool = defineTool({
       corp_name: s.snap.resolved.corp_name,
       corp_code: s.snap.resolved.corp_code,
       window: s.snap.window,
+      years_observed: s.snap.series.length,
       avg_roe_pct: s.snap.ratios.avg_roe_pct,
       roe_stddev: s.snap.ratios.roe_stddev,
       latest_debt_to_equity_pct: s.snap.ratios.latest_debt_to_equity_pct,
@@ -336,7 +342,7 @@ export const buffettQualitySnapshotTool = defineTool({
       mode: "compare",
       inputs: args.corps,
       years: args.years,
-      end_year: args.end_year ?? new Date().getFullYear() - 1,
+      end_year: args.end_year ?? (rows.length ? Math.max(...rows.map((r) => r.window.end_year)) : null),
       rows,
       rankings: {
         by_avg_roe_desc: rankBy(rows, "avg_roe_pct", "desc"),
