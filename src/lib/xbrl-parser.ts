@@ -262,7 +262,11 @@ const XLINK_NS = "http://www.w3.org/1999/xlink";
 const isInstanceNode = (node: any, name: string) =>
   node.namespaceURI === INSTANCE_NS && node.localName === name;
 
-const CONTEXT_ID_PREFIX_RE = /^(BPFY|PFY|CFY)\d+([ed])FY(?:_(.+))?$/;
+/**
+ * 사업보고서는 CFY2024eFY·CFY2024dFY, 1분기·반기·3분기는 FQ·HY·TQ 에 A(누적)나 Q(석 달)를 단다.
+ * 접미사 없는 PFY2024eHY 는 전기말 잔액이고, PFY2024dHY 는 전기 한 해 전체라 중간보고서의 비교 기간이 아니다.
+ */
+const CONTEXT_ID_PREFIX_RE = /^(BPFY|PFY|CFY)\d+([ed])(FY|(?:FQ|HY|TQ)[AQ]?)(?:_(.+))?$/;
 
 /** context id 에서 period bucket + pointType 추정. */
 function classifyContextId(id: string): {
@@ -272,9 +276,9 @@ function classifyContextId(id: string): {
 } {
   const m = CONTEXT_ID_PREFIX_RE.exec(id);
   if (!m) return { periodBucket: null, pointType: "duration", axisTail: null };
-  const [, prefix, type, tail] = m;
-  const periodBucket =
-    prefix === "CFY" ? "current" : prefix === "PFY" ? "prior" : "priorPrior";
+  const [, prefix, type, term, tail] = m;
+  const periodBucket = type === "d" && /^(?:FQ|HY|TQ)$/.test(term) ? null
+    : prefix === "CFY" ? "current" : prefix === "PFY" ? "prior" : "priorPrior";
   return {
     periodBucket,
     pointType: type === "e" ? "instant" : "duration",
@@ -649,6 +653,9 @@ export async function parseXbrlZip(
   const warnings: string[] = [];
   if (errors.length) warnings.push('XBRL 구문 오류 ' + errors.length + '건이 있어 해석한 항목을 확인해야 합니다.');
   if (!facts.length) warnings.push("XBRL 인스턴스에서 공시 항목을 읽지 못했습니다.");
+  if (facts.length && ![...contexts.values()].some((ctx) => ctx.periodBucket)) {
+    warnings.push("당기·전기를 알 수 있는 맥락이 없어 표를 만들지 못했습니다. format=raw 로 원본을 확인하세요.");
+  }
   const excluded = [...contexts.values()].filter((ctx) => ctx.matchesEntity === false).length;
   if (excluded) warnings.push('식별자가 없거나 중복되거나 기준 법인과 다른 맥락 ' + excluded + '건을 제외했습니다.');
   const missing = facts.filter((fact) => !contexts.has(fact.contextRef)).length;
@@ -1081,6 +1088,9 @@ function formatPeriod(dates: { start?: string; end?: string } | null | undefined
   return dates.start ? `${dates.start} ~ ${dates.end}` : dates.end;
 }
 
+/** 원화는 머리말에 한 번만 적는다. 칸마다 적으면 전체 계정 표가 10% 넘게 길어진다. */
+const WON = "KRW";
+
 function renderTable(title: string, table: StatementTable, fallback: Statements["periods"]): string {
   const periods = table.periods ?? fallback;
   const headers = BUCKETS.map((bucket, i) => formatPeriod(periods[bucket], ["당기", "전기", "전전기"][i]));
@@ -1095,7 +1105,7 @@ function renderTable(title: string, table: StatementTable, fallback: Statements[
     const amounts = BUCKETS.map((bucket) => {
       const number = fmt(r[bucket], r.exact_values?.[bucket]);
       const unit = r.units?.[bucket];
-      return unit ? number + " " + unit : number;
+      return r[bucket] == null || unit === WON ? number : number + " " + (unit ?? "단위 미확인");
     });
     lines.push(`| ${indent}${r.label} | ${amounts.join(" | ")} |`);
   }
@@ -1134,7 +1144,7 @@ export function renderMarkdown(st: Statements): string {
   parts.push(
     `# 재무제표 (${st.fs_div === "consolidated" ? "연결" : "별도"}, ${modeLabel})`,
     "",
-    "※ 공시 단위는 숫자 옆에 표시합니다. 단위 표시가 없으면 미확인이며, 모든 기간의 값을 확인할 수 없는 계정은 생략합니다.",
+    "※ 단위 표시가 없는 금액은 원(KRW)입니다. 다른 단위와 확인하지 못한 단위는 숫자 옆에 표시합니다. 모든 기간의 값을 확인할 수 없는 계정은 생략합니다.",
     "",
   );
   if (st.statements.BS) parts.push(renderTable("재무상태표 (BS)", st.statements.BS, st.periods), "");

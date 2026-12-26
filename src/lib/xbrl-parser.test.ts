@@ -596,6 +596,40 @@ describe("XBRL ZIP의 인스턴스와 계산 파일", () => {
     </${p}xbrl>`;
   }
 
+  it.each([["FQ", "03-31"], ["HY", "06-30"], ["TQ", "09-30"]])(
+    "중간보고서(%s)는 누적 기간과 전년 동기를 고르고 재무상태표는 전기말과 견준다", async (term, day) => {
+      // 2025년 분기·반기 보고서의 실제 맥락 ID. A 는 누적, Q 는 석 달, 접미사가 없으면 전기말 또는 전기 한 해다
+      const contexts: Array<[id: string, start: string, end: string]> = [
+        ["CFY2025e" + term + "A", "", "2025-" + day], ["CFY2025d" + term + "A", "2025-01-01", "2025-" + day],
+        ["CFY2025d" + term + "Q", "2025-02-01", "2025-" + day], ["PFY2024e" + term, "", "2024-12-31"],
+        ["PFY2024d" + term, "2024-01-01", "2024-12-31"], ["PFY2024d" + term + "A", "2024-01-01", "2024-" + day],
+        ["PFY2024e" + term + "A", "", "2024-" + day],
+      ];
+      const xml = `<xbrli:xbrl xmlns:xbrli="${ns}" xmlns:iso="http://www.xbrl.org/2003/iso4217" xmlns:ifrs-full="urn:sample:ifrs">` +
+        '<xbrli:unit id="won"><xbrli:measure>iso:KRW</xbrli:measure></xbrli:unit>' +
+        contexts.map(([id, start, end], i) => `<xbrli:context id="${id}_${axis}"><xbrli:entity><xbrli:identifier scheme="urn:example">A</xbrli:identifier></xbrli:entity><xbrli:period>` +
+          (start ? `<xbrli:startDate>${start}</xbrli:startDate><xbrli:endDate>${end}</xbrli:endDate>` : `<xbrli:instant>${end}</xbrli:instant>`) +
+          `</xbrli:period></xbrli:context><ifrs-full:${start ? "Revenue" : "Assets"} contextRef="${id}_${axis}" unitRef="won">${i + 1}</ifrs-full:${start ? "Revenue" : "Assets"}>`).join("") + "</xbrli:xbrl>";
+      const d = await archive([["sample.xbrl", xml]]);
+      expect(d.parseWarnings).toBeUndefined();
+      const st = buildStatements(d, options);
+      expect(st.statements.BS?.rows).toMatchObject([{ tag: "ifrs-full:Assets", current: 1, prior: 4 }]);
+      expect(st.statements.IS?.rows).toMatchObject([{ tag: "ifrs-full:Revenue", current: 2, prior: 6 }]);
+      expect(st.statements.IS?.periods).toMatchObject({ current: { end: "2025-" + day }, prior: { start: "2024-01-01", end: "2024-" + day } });
+    });
+
+  it("당기·전기를 알 수 없는 맥락뿐이면 빈 표와 함께 이유를 알린다", async () => {
+    const d = await archive([["sample.xbrl", report().replaceAll("CFY2024", "X2024")]]);
+    expect(d.parseWarnings?.join(" ")).toContain("당기·전기를 알 수 있는 맥락이 없어");
+  });
+
+  it("원화는 머리말에만 적고 다른 단위는 숫자 옆에 적는다", async () => {
+    const md = renderMarkdown(buildStatements(await archive([["sample.xbrl", report()]]), options));
+    expect(md).toContain("단위 표시가 없는 금액은 원(KRW)입니다");
+    expect(md).toMatch(/\| 130 \| - \| - \|/);
+    expect(md).toContain("| 1.25 KRW/shares |");
+  });
+
   it.each(["xbrli", "i", ""])("인스턴스 접두사 '%s'에서 법인·시점·기간·원화·주당 단위를 유지한다", async (prefix) => {
     const d = await archive([["sample.xbrl", report(prefix)]]);
     expect(d.entityId).toBe("A");
