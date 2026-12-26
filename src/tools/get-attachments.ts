@@ -24,6 +24,8 @@ import { VERSION } from "../version.js";
 // 확인하고 필요하면 차단할 수 있어야 한다.
 const USER_AGENT = `korean-dart-mcp/${VERSION} (+https://github.com/chrisryugj/korean-dart-mcp)`;
 const DART_ORIGIN = "https://dart.fss.or.kr";
+// 원문 XBRL ZIP 의 링크만 OpenDART 주소(cmm/downloadIfrs.do)로 온다.
+const DART_ORIGINS = new Set([DART_ORIGIN, "https://opendart.fss.or.kr"]);
 const MAX_REDIRECTS = 5;
 
 // 주의: 아래 뷰어/다운로드 경로는 dart.fss.or.kr/robots.txt 가 크롤러에 대해
@@ -130,7 +132,7 @@ function dartUrl(href: string, rceptNo: string, base?: string): URL | null {
   } catch {
     return null;
   }
-  if (url.protocol !== "https:" || url.origin !== DART_ORIGIN || url.username || url.password) return null;
+  if (!DART_ORIGINS.has(url.origin) || url.username || url.password) return null;
   // 접수번호가 없는 주소는 허용하되, 중복 키라도 명시한 번호가 모두 일치해야 한다.
   for (const [key, value] of url.searchParams) {
     if (/^(?:rcp|rcpt|rcept)_?no$/i.test(key) && value !== rceptNo) return null;
@@ -147,7 +149,9 @@ function parseAttachmentTable(html: string, pageUrl: string, rceptNo: string): A
   const rows: Attachment[] = [];
   for (const [pair] of cleaned.matchAll(rowRe)) {
     // HTML 파서가 속성 순서·따옴표 차이를 처리하고 파일명과 주소의 문자 참조를 한 번만 푼다.
-    const doc = parser.parseFromString(`<tr>${pair}</a></td></tr>`, "text/html");
+    // 주소의 "&lang=ko" 는 문자 참조가 아니다. 브라우저도 뒤에 "=" 가 오면 풀지 않는다.
+    const source = pair.replace(/&(?=\w+=)/g, "&amp;");
+    const doc = parser.parseFromString(`<tr>${source}</a></td></tr>`, "text/html");
     const cells = doc.getElementsByTagName("td");
     const link = cells[1]?.getElementsByTagName("a")[0];
     if (!cells[0]?.getAttribute("class")?.split(/\s+/).includes("tL")) continue;

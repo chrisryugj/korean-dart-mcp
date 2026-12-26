@@ -334,3 +334,9 @@ it("서로 다른 주소도 다섯 번까지만 이동하고 한도 초과 응�
   expect(urls).toEqual([viewer, ...[1, 2, 3, 4, 5].map((n) => `${origin}/step${n}`)]);
   expect(cancel).toHaveBeenCalledOnce();
 });
+
+it("OpenDART 주소로 오는 원문 XBRL ZIP 도 목록에 남기고 주소의 &lang 을 기호로 바꾸지 않는다", async () => {
+  const href = `https://opendart.fss.or.kr/cmm/downloadIfrs.do?rcp_no=${rcept_no}&dcm_no=22&lang=ko`;
+  const { run } = setup(node, `<tr><td class="tL">사업보고서_IFRS(원문XBRL).zip</td><td><a class="btnFile" href="${href}"></a></td></tr>`);
+  expect(await run()).toMatchObject({ count: 1, attachments: [{ index: 0, format: "zip", download_url: href }] });
+});
