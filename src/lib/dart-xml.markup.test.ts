@@ -77,7 +77,7 @@ it("태그처럼 보이는 글이 길게 이어져도 바로 끝난다", () => {
 });
 
 it("format=text 도 글자로 쓴 꺾쇠를 양쪽 다 살린다", async () => {
-  const zip = zipOf("<DOCUMENT><P>&lt;당기&gt; <BGMI></P></DOCUMENT>");
+  const zip = zipOf("<DOCUMENT><STYLE>.a { }</STYLE><P>&lt;당기&gt; <BGMI></P></DOCUMENT>");
   const ctx = { client: { getZip: async () => zip } } as unknown as ToolCtx;
   const r = (await downloadDocumentTool.handler({ rcept_no: "20240101000001", format: "text" }, ctx)) as any;
   expect(r.content).toBe("<당기> <BGMI>");
