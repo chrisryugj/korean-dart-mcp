@@ -45,10 +45,10 @@ interface DartListResp {
 }
 
 interface AuditItem {
-  adt_adtor?: string; // 감사인
+  bsns_year?: string; // "제55기 (당기)" 또는 "제55기". 당기가 맨 앞에 오고, 연결과 별도로 두 번 온다.
+  adtor?: string; // 감사인
   adt_opinion?: string; // 감사의견
-  em_ph?: string; // 강조사항
-  bsis_erodt?: string;
+  emphs_matter?: string; // 강조사항
   [k: string]: string | undefined;
 }
 
@@ -67,6 +67,22 @@ function defaultRange(args: { start?: string; end?: string }): { bgn_de: string;
     bgn = ymd(d);
   }
   return { bgn_de: bgn, end_de: end };
+}
+
+/** 값이 없으면 "-" 나 "해당사항 없음" 이 온다. */
+function auditText(s: string | undefined): string | null {
+  const text = s?.replace(/\s+/g, " ").trim() ?? "";
+  return /^(-|(해당사항)?없음)?$/.test(compact(text)) ? null : text;
+}
+
+/** "삼일\n회계법인", "적 정" 처럼 낱말 안에도 공백이 섞여 온다. */
+function compact(s: string | null | undefined): string {
+  return (s ?? "").replace(/\s+/g, "");
+}
+
+/** "부적정"과 "비적정"에도 "적정"이 들어 있어 낱말만 찾으면 적정으로 읽힌다. */
+export function isNonCleanOpinion(opinion: string | null): boolean {
+  return /[부비]적정|한정|거절|adverse|disclaimer|(?<!un)qualified/i.test(compact(opinion));
 }
 
 export const disclosureAnomalyTool = defineTool({
@@ -111,7 +127,7 @@ export const disclosureAnomalyTool = defineTool({
 
     // 자본 스트레스 공시 (이벤트 키워드)
     const capitalStress = disclosures.filter((d) =>
-      /(유상증자|전환사채|신주인수권부사채|교환사채|자기주식 처분)/.test(d.report_nm),
+      /(유상증자|전환사채|신주인수권부사채|교환사채|자기주식\s*처분결정)/.test(d.report_nm),
     );
 
     // 2. 감사인·의견 시계열
@@ -147,22 +163,28 @@ export const disclosureAnomalyTool = defineTool({
       }),
     );
 
-    const auditTimeline = auditResults.map((r) => ({
-      year: r.year,
-      auditor: r.items[0]?.adt_adtor ?? null,
-      opinion: r.items[0]?.adt_opinion ?? null,
-      emphasis: r.items[0]?.em_ph ?? null,
-      status: r.status ?? null,
-      message: (r as { message?: string }).message ?? null,
-    }));
+    const auditTimeline = auditResults.map((r) => {
+      // 당기의 연결과 별도 행을 함께 본다. 어느 한쪽만 비적정이어도 그 의견을 앞세운다.
+      const current = r.items.filter((i) => compact(i.bsns_year) === compact(r.items[0].bsns_year));
+      const values = (key: "adtor" | "adt_opinion" | "emphs_matter") =>
+        current.map((i) => auditText(i[key])).filter((v): v is string => v !== null);
+      const opinions = values("adt_opinion");
+      return {
+        year: r.year,
+        auditor: compact(values("adtor")[0]) || null,
+        opinion: opinions.find(isNonCleanOpinion) ?? opinions[0] ?? null,
+        emphasis: values("emphs_matter")[0] ?? null,
+        status: r.status ?? null,
+        message: (r as { message?: string }).message ?? null,
+      };
+    });
 
     const auditors = auditTimeline.map((a) => a.auditor).filter((x): x is string => Boolean(x));
     const uniqueAuditors = Array.from(new Set(auditors));
-    const auditor_changes = Math.max(0, uniqueAuditors.length - 1);
+    const auditorPath = auditors.filter((name, i) => name !== auditors[i - 1]);
+    const auditor_changes = Math.max(0, auditorPath.length - 1);
 
-    const nonCleanOpinions = auditTimeline.filter(
-      (a) => a.opinion && !/(적정|unqualified)/i.test(a.opinion),
-    );
+    const nonCleanOpinions = auditTimeline.filter((a) => isNonCleanOpinion(a.opinion));
 
     // 3. 점수 계산 (0-100)
     let score = 0;
@@ -239,7 +261,7 @@ export const disclosureAnomalyTool = defineTool({
       },
       bgn_de,
       end_de,
-      auditors: uniqueAuditors,
+      auditors: auditorPath,
     });
 
     return {
