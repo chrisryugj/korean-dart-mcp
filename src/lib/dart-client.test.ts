@@ -51,3 +51,53 @@ it("HTTP 오류와 ZIP 자리에 온 DART 오류를 구분해 알린다", async 
   const empty = await serve((res) => res.end('{"status":"013","message":"조회된 데이타가 없습니다."}'));
   await expect(empty.getZip("document.xml")).rejects.toThrow("[013] 조회된 데이타가 없습니다.");
 });
+
+function mockZipResponse(body: string | ArrayBuffer) {
+  vi.stubGlobal("fetch", async () =>
+    new Response(body, { headers: { "content-type": "application/zip" } }),
+  );
+  return new DartClient({ apiKey: "test" });
+}
+
+it("ZIP 대신 512바이트가 넘는 JSON 오류가 오면 코드와 한글 메시지 앞부분을 알린다", async () => {
+  const message = "요청이 거부되었습니다. " + "가".repeat(200);
+  const client = mockZipResponse(JSON.stringify({ message, status: "020" }));
+  await expect(client.getZip("document.xml")).rejects.toThrow("[020] 요청이 거부되었습니다.");
+});
+
+it("UTF-8 BOM으로 시작하는 JSON 오류도 코드와 한글 메시지를 알린다", async () => {
+  const client = mockZipResponse('\uFEFF{"status":"013","message":"조회 결과가 없습니다."}');
+  await expect(client.getZip("document.xml")).rejects.toThrow("[013] 조회 결과");
+});
+
+it("긴 메시지는 일부만 보여 주고 숫자로 온 상태 코드도 보존한다", async () => {
+  const message = "확인".repeat(300) + "마지막";
+  const client = mockZipResponse(JSON.stringify({ status: 800, message }));
+  await expect(client.getZip("corpCode.xml")).rejects.toThrow(
+    new Error(`DART corpCode.xml → [800] ${message.slice(0, 200)}`),
+  );
+});
+
+it("64 KiB가 넘는 오류 본문은 전체를 해석하지 않는다", async () => {
+  const client = mockZipResponse(JSON.stringify({ status: "020", message: "가".repeat(22000) }));
+  await expect(client.getZip("document.xml")).rejects.toThrow("비-ZIP 응답");
+});
+
+it("잘못된 JSON은 비-ZIP 응답으로 알린다", async () => {
+  const client = mockZipResponse('{"status":"013","message":"잘린 응답"');
+  await expect(client.getZip("document.xml")).rejects.toThrow("비-ZIP 응답");
+});
+
+it.each(["PK", "PKZZ"])("불완전하거나 잘못된 ZIP 서명 %j는 거부한다", async (body) => {
+  const client = mockZipResponse(body);
+  await expect(client.getZip("document.xml")).rejects.toThrow("비-ZIP 응답");
+});
+
+it.each(["PK\u0003\u0004", "PK\u0005\u0006"])(
+  "ZIP 서명 %j로 시작하는 버퍼를 그대로 돌려준다",
+  async (signature) => {
+    const body = new Uint8Array([...Buffer.from(signature), 0x00, 0xff, 0x80]);
+    const client = mockZipResponse(body.buffer);
+    expect(await client.getZip("document.xml")).toStrictEqual(Buffer.from(body));
+  },
+);
