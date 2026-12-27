@@ -37,7 +37,7 @@ export class DartClient {
   }
 
   /** ZIP 엔드포인트 호출 (corp_code 덤프, 원문 XML, XBRL 등).
-   *  DART 는 에러 시 Content-Type 은 zip 이지만 바디는 {"status":"013",...} JSON 을 돌려준다. */
+   *  오류면 HTTP 200 으로 상태 코드와 메시지가 든 XML(또는 JSON)이 온다. */
   async getZip(
     path: string,
     params: Record<string, string | number | undefined> = {},
@@ -54,6 +54,9 @@ export class DartClient {
     const head = buf.subarray(0, 512).toString("utf8");
     if (buf.length <= 64 * 1024) {
       const text = buf.toString("utf8").trimStart();
+      // 실제 OpenDART 는 ZIP 자리의 오류를 XML 로 보낸다: <result><status>013</status><message>접수번호 오류 : …</message></result>
+      const xml = /^(?:<\?xml[^>]*>\s*)?<result>\s*<status>([^<]{1,32})<\/status>\s*<message>([^<]*)<\/message>/.exec(text);
+      if (xml) throw new Error(`DART ${path} → [${xml[1]}] ${xml[2].slice(0, 200)}`);
       if (text.startsWith("{")) {
         let err: { status?: unknown; message?: unknown } | undefined;
         try {

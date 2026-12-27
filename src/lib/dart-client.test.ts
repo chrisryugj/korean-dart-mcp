@@ -70,6 +70,14 @@ it("UTF-8 BOM으로 시작하는 JSON 오류도 코드와 한글 메시지를 �
   await expect(client.getZip("document.xml")).rejects.toThrow("[013] 조회 결과");
 });
 
+it("실제 OpenDART 처럼 XML 로 온 오류도 코드와 메시지를 알린다", async () => {
+  const xml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><result><status>013</status><message>접수번호 오류 : 20240101000001</message></result>';
+  await expect(mockZipResponse(xml).getZip("document.xml")).rejects.toThrow(
+    new Error("DART document.xml → [013] 접수번호 오류 : 20240101000001"),
+  );
+  await expect(mockZipResponse("<html><body>점검 중</body></html>").getZip("document.xml")).rejects.toThrow("비-ZIP 응답");
+});
+
 it("긴 메시지는 일부만 보여 주고 숫자로 온 상태 코드도 보존한다", async () => {
   const message = "확인".repeat(300) + "마지막";
   const client = mockZipResponse(JSON.stringify({ status: 800, message }));
