@@ -81,6 +81,20 @@ export function calendarDay(input: unknown): string | null {
     ? parts[1] + parts[3] + parts[4] : null;
 }
 
+/** 종료일만 지정해도 해당 일자에서 거슬러 계산한다. 윤일의 대응일은 2월 말일이다. */
+export function reportRange(args: { start?: string; end?: string }) {
+  const today = new Date(Date.now() + 9 * 3600_000).toISOString().slice(0, 10);
+  const end_de = writtenDay(args.end === undefined ? today : args.end);
+  if (!end_de) throw new Error("유효한 달력 날짜를 종료일로 입력하세요.");
+  const y = Number(end_de.slice(0, 4)) - 3;
+  const md = end_de.slice(4);
+  const fallback = String(y).padStart(4, "0") + (md === "0229" ? "0228" : md);
+  const bgn_de = writtenDay(args.start === undefined ? fallback : args.start);
+  if (!bgn_de) throw new Error("유효한 달력 날짜를 시작일로 입력하세요.");
+  if (bgn_de > end_de) throw new Error("시작일이 종료일보다 늦습니다.");
+  return { bgn_de, end_de };
+}
+
 /** calendarDay 에 "2024년 1월 5일" 을 더한 것. 주요사항보고서의 결정일과 사용자가 적는 기간이 이렇게 온다. */
 export function writtenDay(input: unknown): string | null {
   const m = typeof input === "string" ? /^(\d{4})\s*년\s*(\d{1,2})\s*월\s*(\d{1,2})\s*일$/.exec(input.trim()) : null;

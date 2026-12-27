@@ -14,6 +14,19 @@ function setup(reply: (q: Query) => object) {
 }
 const filing = (rcept_dt: string | number | undefined, report_nm = "사업보고서") => ({ corp_code: "00000001", rcept_dt: String(rcept_dt), rcept_no: `${rcept_dt}000001`, report_nm });
 
+it.each(["", "   ", "\t\n"])("회사를 비워도 전체 공시 검색으로 넓히지 않는다 (%j)", async (corp) => {
+  const t = setup(() => ({ status: "013" }));
+  await expect(t.run({ corp, all_pages: true })).rejects.toThrow();
+  expect(t.getJson).not.toHaveBeenCalled();
+});
+
+it("회사를 생략할 때만 전체 공시를 조회한다", async () => {
+  const t = setup(() => ({ status: "013" }));
+  await t.run({ days: 1 });
+  await t.run({ corp: "시험회사", days: 1 });
+  expect(t.getJson.mock.calls.map(([, q]) => q.corp_code)).toEqual([undefined, "00000001"]);
+});
+
 it("days 는 지정한 종료일에서 거꾸로 센다", async () => {
   const t = setup(() => ({ status: "013" }));
   const r = await t.run({ days: 3, end: "2024-06-05" });

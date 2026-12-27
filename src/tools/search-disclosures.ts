@@ -84,7 +84,7 @@ const PRESETS: Record<string, Preset> = {
 const PRESET_KEYS = Object.keys(PRESETS) as [string, ...string[]];
 
 const Input = z.object({
-  corp: z.string().optional().describe("회사명/종목코드/corp_code. 생략 시 전체"),
+  corp: z.string().trim().min(1, "회사를 지정하려면 회사명이나 코드를 입력하세요.").optional().describe("회사명/종목코드/corp_code. 생략 시 전체"),
   begin: z.string().optional().describe("시작일 YYYY-MM-DD (생략 시 기본값)"),
   end: z.string().optional().describe("종료일 (생략 시 오늘)"),
   days: z
@@ -353,7 +353,7 @@ export const searchDisclosuresTool = defineTool({
     // corp 해석
     let corp_code: string | undefined;
     let resolved: { corp_code: string; corp_name: string } | null = null;
-    if (args.corp) {
+    if (args.corp !== undefined) {
       const r = resolveCorp(ctx.resolver, args.corp);
       corp_code = r.corp_code;
       resolved = { corp_code: r.corp_code, corp_name: r.corp_name };
