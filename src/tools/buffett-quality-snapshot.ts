@@ -48,10 +48,16 @@ function parseAmount(v: string | undefined): number | null {
   return Number.isFinite(n) ? n : null;
 }
 
+const INCOME_TOTAL_IDS: Partial<Record<string, RegExp>> = {
+  revenue: /^ifrs(?:-full)?_Revenue$/,
+  operating_income: /^dart_OperatingIncomeLoss$/,
+  net_income: /^ifrs(?:-full)?_ProfitLoss$/,
+};
+
 const ACCOUNT_MATCHERS: Record<string, RegExp[]> = {
-  revenue: [/^(매출액|영업수익|수익\(매출액\))$/, /^수익$/, /매출/],
-  operating_income: [/^영업이익(\([손실]*\))?$/, /영업이익/],
-  net_income: [/^당기순이익(\([손실]*\))?$/, /당기순이익/],
+  revenue: [/^(매출액|영업수익|수익\(매출액\))$/, /^수익$/, /^(매출|영업수익\(매출액\)|매출액\((영업수익|수익)\))$/],
+  operating_income: [/^영업이익(\((영업)?손실\))?$/],
+  net_income: [/^(연결)?당기순이익(\((당기순)?손실\))?$/],
   assets: [/^자산총계$/],
   liabilities: [/^부채총계$/],
   equity: [/^자본총계$/],
@@ -62,12 +68,26 @@ function pickAccount(
   key: keyof typeof ACCOUNT_MATCHERS,
   period: "thstrm" | "frmtrm" | "bfefrmtrm",
 ): number | null {
+  const field = `${period}_amount`;
+  const totalId = INCOME_TOTAL_IDS[key];
+  if (totalId) {
+    // 부문별 행도 총액과 같은 표준 ID를 쓸 수 있다.
+    items = items.filter((it) => {
+      const detail = it.account_detail?.trim();
+      return (!detail || detail === "-") && !/부문/.test(it.account_nm ?? "");
+    });
+    const total = items.find((it) => totalId.test(it.account_id ?? ""));
+    if (total) return parseAmount(total[field]);
+    // 원가나 귀속분의 표준 ID가 있으면 표시명이 같아도 총액으로 쓰지 않는다.
+    items = items.filter((it) => !/^ifrs(?:-full)?_(CostOfSales|ProfitLossAttributableTo.+)$/.test(it.account_id ?? ""));
+  }
   for (const pat of ACCOUNT_MATCHERS[key]) {
-    const hit = items.find((it) => pat.test(it.account_nm ?? ""));
-    if (hit) {
-      const field = `${period}_amount` as keyof AccountItem;
-      return parseAmount(hit[field] as string | undefined);
-    }
+    const hit = items.find((it) => {
+      const name = it.account_nm ?? "";
+      // 주석 번호와 띄어쓰기만 없애고, 부문·귀속 대상을 나타내는 문구는 남긴다.
+      return pat.test(totalId ? name.replace(/\s+/g, "").replace(/\(주석\d+\)$/, "") : name);
+    });
+    if (hit) return parseAmount(hit[field]);
   }
   return null;
 }
