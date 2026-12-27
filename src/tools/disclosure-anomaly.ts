@@ -13,12 +13,12 @@
  */
 
 import { z } from "zod";
-import { defineTool, failureCause, normalizeDate, resolveCorp, statusCause } from "./_helpers.js";
+import { defineTool, failureCause, reportRange, resolveCorp, statusCause } from "./_helpers.js";
 
 const Input = z.object({
   corp: z.string().min(1).describe("회사명/종목코드/corp_code"),
-  start: z.string().optional().describe("기간 시작 (기본: 3년 전)"),
-  end: z.string().optional().describe("기간 종료 (기본: 오늘)"),
+  start: z.string().optional().describe("기간 시작 (기본: 종료일의 3년 전)"),
+  end: z.string().optional().describe("기간 종료 (기본: 한국 시간 오늘)"),
   audit_years: z
     .array(z.number().int().min(2015))
     .optional()
@@ -50,23 +50,6 @@ interface AuditItem {
   adt_opinion?: string; // 감사의견
   emphs_matter?: string; // 강조사항
   [k: string]: string | undefined;
-}
-
-function ymd(d: Date): string {
-  return d.toISOString().slice(0, 10).replace(/-/g, "");
-}
-
-function defaultRange(args: { start?: string; end?: string }): { bgn_de: string; end_de: string } {
-  const end = args.end ? normalizeDate(args.end) : ymd(new Date());
-  let bgn: string;
-  if (args.start) {
-    bgn = normalizeDate(args.start);
-  } else {
-    const d = new Date();
-    d.setFullYear(d.getFullYear() - 3);
-    bgn = ymd(d);
-  }
-  return { bgn_de: bgn, end_de: end };
 }
 
 /** 값이 없으면 "-", "해당사항 없음", "특이사항 없음." 처럼 온다. */
@@ -204,7 +187,7 @@ export const disclosureAnomalyTool = defineTool({
   input: Input,
   handler: async (ctx, args) => {
     const record = resolveCorp(ctx.resolver, args.corp);
-    const { bgn_de, end_de } = defaultRange(args);
+    const { bgn_de, end_de } = reportRange(args);
 
     // 1. 공시 목록 수집 (페이지 순회)
     const disclosures: ListItem[] = [];

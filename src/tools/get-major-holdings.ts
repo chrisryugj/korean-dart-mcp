@@ -9,7 +9,7 @@
  */
 
 import { z } from "zod";
-import { calendarDay, defineTool, failureCause, resolveCorp, statusCause } from "./_helpers.js";
+import { calendarDay, defineTool, failureCause, reportRange, resolveCorp, statusCause } from "./_helpers.js";
 
 const Input = z.object({
   corp: z.string().min(1).describe("회사명/종목코드/corp_code"),
@@ -38,20 +38,6 @@ interface DartListResp {
   status: string;
   message?: string;
   list?: unknown;
-}
-
-/** 종료일만 지정해도 해당 일자에서 거슬러 계산한다. 윤일의 대응일은 2월 말일이다. */
-function reportRange(args: { start?: string; end?: string }) {
-  const today = new Date(Date.now() + 9 * 3600_000).toISOString().slice(0, 10);
-  const end_de = calendarDay(args.end === undefined ? today : args.end);
-  if (!end_de) throw new Error("유효한 달력 날짜를 종료일로 입력하세요.");
-  const y = Number(end_de.slice(0, 4)) - 3;
-  const md = end_de.slice(4);
-  const fallback = String(y).padStart(4, "0") + (md === "0229" ? "0228" : md);
-  const bgn_de = calendarDay(args.start === undefined ? fallback : args.start);
-  if (!bgn_de) throw new Error("유효한 달력 날짜를 시작일로 입력하세요.");
-  if (bgn_de > end_de) throw new Error("시작일이 종료일보다 늦습니다.");
-  return { bgn_de, end_de };
 }
 
 function selectHoldings(rows: unknown[], corpCode: string, start: string, end: string, limit: number) {
