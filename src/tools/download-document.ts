@@ -75,6 +75,7 @@ export const downloadDocumentTool = defineTool({
       return returned;
     };
     const recovered: string[] = [];
+    const privateUse: string[] = [];
     const undecoded: string[] = [];
     const empty: string[] = [];
     let rawCharCount = 0;
@@ -85,7 +86,10 @@ export const downloadDocumentTool = defineTool({
       let xml: string | undefined;
       let text = "";
       try {
-        xml = decodeXml(data, () => recovered.push(name));
+        xml = decodeXml(data, (mislabeled, hasPrivateUse) => {
+          if (mislabeled) recovered.push(name);
+          if (hasPrivateUse) privateUse.push(name);
+        });
         rawCharCount += xml.length;
         text = render(xml);
       } catch {
@@ -107,6 +111,10 @@ export const downloadDocumentTool = defineTool({
     if (recovered.length) {
       warnings.push("UTF-8 선언과 달라 CP949로 복원한 파일: " + recovered.join(", ") +
         ". 한글 문서명과 원본 바이트 일치를 확인했습니다.");
+    }
+    if (privateUse.length) {
+      warnings.push("Windows-949 사용자 정의 문자를 보존한 파일: " + privateUse.join(", ") +
+        ". 원래 글자 모양은 문서 작성 환경에 따라 다를 수 있습니다.");
     }
     if (undecoded.length) {
       warnings.push("인코딩을 해석하지 못한 파일: " + undecoded.join(", ") +
@@ -168,6 +176,20 @@ function xmlToText(xml: string): string {
     .trim();
 }
 
+// 일반 해독에 실패한 구형 공시의 복원 근거를 확인한다.
+function hasKoreanDocumentName(xml: string): boolean {
+  // 주석과 처리 지시문은 빼고 CDATA 안의 태그 예시는 글자로만 읽는다.
+  const header = xml.slice(0, 8192).replace(
+    /<!--[\s\S]*?(?:-->|$)|<\?[\s\S]*?(?:\?>|$)|<!\[CDATA\[([\s\S]*?)(?:\]\]>|$)/g,
+    (_, text?: string) => text?.replace(/</g, "&lt;") ?? "",
+  );
+  // 첫 문서명만 검사한다. 본문 안의 동명 태그나 속성에 든 한글은 근거가 아니다.
+  const tag = /<(DOCUMENT-NAME|BODY)(?=[\s/>])(?:[^"'<>]|"[^"]*"|'[^']*')*>/i.exec(header);
+  if (!tag || tag[1].toUpperCase() === "BODY" || tag[0].endsWith("/>")) return false;
+  const title = /^([^<]*)<\/DOCUMENT-NAME\s*>/i.exec(header.slice(tag.index + tag[0].length));
+  return !!title && /[가-힣]{2}/.test(title[1]);
+}
+
 function declaredEncoding(head: string): string {
   // XML 선언이 우선이다. 거래소 HTML은 짧은 형식과 Content-Type 형식을 모두 쓴다.
   const declaration = /^\s*<\?xml\s[^<>]*?\bencoding\s*=\s*["']([^"']*)["']/i.exec(head);
@@ -194,7 +216,39 @@ function declaredEncoding(head: string): string {
   return "utf-8";
 }
 
-function decodeXml(buf: Buffer, recovered: () => void): string {
+// Windows-949의 사용자 정의 영역은 ICU windows-949-2000.ucm에서
+// C9A1~C9FE, FEA1~FEFE 순으로 U+E000~U+E0BB에 대응한다.
+function decodeKoreanReport(buf: Buffer): string | undefined {
+  const parts: string[] = [];
+  // 사용자 정의 문자가 연속돼도 임시 목록은 한 조각으로 제한한다.
+  const size = 64 * 1024;
+  for (let start = 0; start < buf.length;) {
+    const codes: number[] = [];
+    let masked: Buffer | undefined;
+    let end = start;
+    // 한글 두 글자 사이에도 같은 바이트열이 올 수 있다. 두 바이트 글자는 쪼개지 않는다.
+    while (end < buf.length && end - start < size) {
+      const lead = buf[end++];
+      if (lead < 0x80 || end === buf.length) continue;
+      const trail = buf[end++];
+      if ((lead === 0xc9 || lead === 0xfe) && trail >= 0xa1 && trail <= 0xfe) {
+        codes.push((lead === 0xc9 ? 0xe000 : 0xe05e) + trail - 0xa1);
+        // decodeXml이 원본 NUL을 거부했으므로 빈 두 자리를 임시 표시로 쓸 수 있다.
+        masked ??= Buffer.from(buf.subarray(start, start + size + 1));
+        masked[end - start - 2] = masked[end - start - 1] = 0;
+      }
+    }
+    const bytes = masked ? masked.subarray(0, end - start) : buf.subarray(start, end);
+    const text = iconv.decode(bytes, "cp949");
+    if (text.includes("\uFFFD") || !iconv.encode(text, "cp949").equals(bytes)) return;
+    let next = 0;
+    parts.push(masked ? text.replace(/\0\0/g, () => String.fromCharCode(codes[next++])) : text);
+    start = end;
+  }
+  return parts.join("");
+}
+
+function decodeXml(buf: Buffer, recovered: (mislabeled: boolean, hasPrivateUse: boolean) => void): string {
   // UTF-16 선언 자체는 UTF-8로 읽을 수 없다. 바이트 순서 표시 또는 XML의 첫 태그로 먼저 판별한다.
   const head = buf.subarray(0, 8192);
   const bom = buf[0] === 0xff && buf[1] === 0xfe ? "utf16le"
@@ -218,11 +272,11 @@ function decodeXml(buf: Buffer, recovered: () => void): string {
   if (xml.includes("\uFFFD") && (!utf8 || !Buffer.from(xml).equals(buf))) {
     // 일부 구형 공시는 UTF-8로 명시한 XML을 실제로는 한국어 코드 페이지로 저장했다.
     // 일반적인 잘림이나 손상을 한글로 오인하지 않도록 DART 문서 구조와 역변환을 모두 확인한다.
-    if (utf8 && /^\s*<\?xml\s[^<>]*?\bencoding\s*=\s*["']utf-?8["'][^<>]*\?>\s*<DOCUMENT(?:\s|>)/i.test(bytes)) {
-      const korean = iconv.decode(buf, "cp949");
-      if (!korean.includes("\uFFFD") && /<DOCUMENT-NAME(?:\s[^<>]*)?>[^<>]*[가-힣]{2}[^<>]*<\/DOCUMENT-NAME>/i.test(korean.slice(0, 8192))
-          && iconv.encode(korean, "cp949").equals(buf)) {
-        recovered();
+    if ((utf8 || /^(?:cp949|windows-?949|euc-?kr)$/.test(enc)) &&
+        /^\s*<\?xml\s[^<>]*?\bencoding\s*=\s*["'](?:utf-?8|cp949|windows-?949|euc-?kr)["'][^<>]*\?>\s*<DOCUMENT(?:\s|>)/i.test(bytes)) {
+      const korean = decodeKoreanReport(buf);
+      if (korean && hasKoreanDocumentName(korean)) {
+        recovered(utf8, /[\uE000-\uE0BB]/.test(korean));
         return korean;
       }
     }

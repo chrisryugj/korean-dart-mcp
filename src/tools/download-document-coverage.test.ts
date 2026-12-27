@@ -274,6 +274,115 @@ it.each(["raw", "text", "markdown"])("UTF-8로 표시된 옛 한글 공시를 �
   if (format === "raw") expect(body.content).toContain(oldReport);
 });
 
+// 일반 한글의 끝 바이트와 다음 글자 첫 바이트에도 C9 A1이 나타난다.
+const overlapping = Buffer.from([0xb0, 0xc9, 0xa1, 0xa2]);
+const privateCodes = Buffer.from([0xc9, 0xa1, 0xc9, 0xfe, 0xfe, 0xa1, 0xfe, 0xfe]);
+
+function legacyXml(bytes: Buffer, encoding = "utf-8") {
+  const [left, right] = oldReport.replace("utf-8", encoding).split("12,345");
+  return Buffer.concat([iconv.encode(left, "cp949"), bytes, iconv.encode(right, "cp949")]);
+}
+
+it.each(["raw", "text", "markdown"])("구형 공시의 Windows-949 사용자 정의 코드를 문자 경계에서만 보존한다 (%s)", async (format) => {
+  const bytes = legacyXml(Buffer.concat([overlapping, privateCodes, overlapping]));
+  const original = Buffer.from(bytes);
+  const result = await run([["구공시.xml", bytes]], { format });
+  const side = iconv.decode(overlapping, "cp949");
+  expect(result).toMatchObject({
+    file_coverage: [{ status: "full" }],
+    warning: expect.stringContaining("사용자 정의"),
+  });
+  const content = (result as { content: string }).content;
+  const restored = side + "\uE000\uE05D\uE05E\uE0BB" + side;
+  if (format === "raw") expect(content).toBe(oldReport.replace("12,345", restored));
+  else expect(content).toContain(restored);
+  expect(bytes).toEqual(original);
+});
+
+it("명시된 CP949와 UTF-8을 구별하고 손상된 첨부는 복원하지 않는다", async () => {
+  const pair = privateCodes.subarray(0, 2);
+  const valid = oldReport.replace("12,345", pair.toString("utf8"));
+  const result = await run([
+    ["한글.xml", legacyXml(pair, "cp949")],
+    ["정상.xml", valid],
+    ["잘림.xml", Buffer.concat([legacyXml(pair), Buffer.from([0x81])])],
+    ["널.xml", legacyXml(Buffer.concat([pair, Buffer.from([0, 0])]))],
+    ["범위밖.xml", legacyXml(Buffer.from([0xfe, 0xa0]))],
+    ["손상.xml", legacyXml(Buffer.from([0xff, 0xc9, 0xa1]))],
+  ], { format: "raw" });
+  expect(result).toMatchObject({
+    file_coverage: [{ status: "full" }, { status: "full" },
+      { status: "conversion_failed" }, { status: "conversion_failed" },
+      { status: "conversion_failed" }, { status: "conversion_failed" }],
+    warning: expect.stringContaining("사용자 정의"),
+  });
+  const body = result as { content: string; warning: string };
+  expect(body.content).toContain(oldReport.replace("utf-8", "cp949").replace("12,345", "\uE000"));
+  expect(body.content).toContain(valid);
+  expect(body.warning).not.toContain("정상.xml");
+});
+
+it("조각을 가로지르는 사용자 정의 문자와 두 영역의 모든 코드를 보존한다", async () => {
+  const prefix = oldReport.split("12,345")[0];
+  const pad = " ".repeat(65535 - iconv.encode(prefix, "cp949").length);
+  const codes = Array.from({ length: 188 }, (_, i) => Buffer.from([i < 94 ? 0xc9 : 0xfe, 0xa1 + i % 94]));
+  const input = legacyXml(Buffer.concat([Buffer.from(pad), ...codes]));
+  const expected = codes.map((_, i) => String.fromCharCode(0xe000 + i)).join("");
+  expect(await run([["원문.xml", input]], { format: "raw" })).toMatchObject({
+    content: oldReport.replace("12,345", pad + expected),
+    file_coverage: [{ status: "full" }],
+  });
+});
+
+it.each(["raw", "text", "markdown"])("구형 공시의 문서명 속성 안에 부등호가 있어도 한글 제목을 확인한다 (%s)", async (format) => {
+  const report = oldReport.replace('ACODE="11011"', 'ACODE="11011" ENG="A > B > C"');
+  const [before, after] = report.split("12,345");
+  const data = Buffer.concat([iconv.encode(before, "cp949"), privateCodes, iconv.encode(after, "cp949")]);
+  const result = await run([["원문.xml", data]], { format });
+  expect(result).toMatchObject({
+    file_coverage: [{ status: "full" }],
+    content: expect.stringContaining("사업보고서"),
+    warning: expect.stringContaining("사용자 정의"),
+  });
+  if (format === "raw") expect((result as { content: string }).content).toContain('ENG="A > B > C"');
+});
+
+it("주석·CDATA·처리 지시문과 속성에 적힌 한글을 실제 문서명으로 세지 않는다", async () => {
+  const title = "<DOCUMENT-NAME>사업보고서</DOCUMENT-NAME>";
+  const doc = oldReport.replace("사업보고서", "Report");
+  const files = [
+    doc.replace("<DOCUMENT>", `<DOCUMENT><!--${title}-->`),
+    doc.replace("<BODY>", `<BODY><![CDATA[${title}]]>`),
+    doc.replace("<DOCUMENT>", `<DOCUMENT><?note ${title}?>`),
+    doc.replace('ACODE="11011"', "ENG='A > 한글'"),
+  ].map((text, i): [string, Buffer] => [i + ".xml", iconv.encode(text, "cp949")]);
+  expect(await run(files, { format: "raw" })).toMatchObject({
+    raw_char_count: 0,
+    file_coverage: files.map(() => ({ status: "conversion_failed" })),
+  });
+});
+
+it("문서명 안의 CDATA만 제목의 일부로 읽는다", async () => {
+  const report = oldReport.replace("사업보고서", "<![CDATA[사업보고서]]>");
+  expect(await run([["공시.xml", iconv.encode(report, "cp949")]], { format: "raw" })).toMatchObject({
+    content: report,
+    file_coverage: [{ status: "full" }],
+  });
+});
+
+it("제목이 없거나 비어 있으면 본문의 동명 태그로 대체하지 않는다", async () => {
+  const files = ["", "<DOCUMENT-NAME/>", "<DOCUMENT-NAME>Report</DOCUMENT-NAME>"].map(
+    (header, i): [string, Buffer] => [
+      i + ".xml",
+      iconv.encode(oldReport.replace(/<DOCUMENT-NAME.*?<BODY>/, header + "<BODY><DOCUMENT-NAME>예시</DOCUMENT-NAME>"), "cp949"),
+    ],
+  );
+  expect(await run(files, { format: "raw" })).toMatchObject({
+    raw_char_count: 0,
+    file_coverage: files.map(() => ({ status: "conversion_failed" })),
+  });
+});
+
 it("한글 문서명 없는 비표준 파일과 손상된 본문을 CP949로 잘못 복원하지 않는다", async () => {
   const files: [string, Buffer][] = [
     ["비표준.xml", iconv.encode(oldReport.replace("사업보고서", "Report"), "cp949")],
