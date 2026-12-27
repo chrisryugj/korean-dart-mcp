@@ -95,9 +95,11 @@ export function reportRange(args: { start?: string; end?: string }) {
   return { bgn_de, end_de };
 }
 
-/** calendarDay 에 "2024년 1월 5일" 을 더한 것. 주요사항보고서의 결정일과 사용자가 적는 기간이 이렇게 온다. */
+/** calendarDay 에 "2024년 1월 5일", "2024. 1. 5.", "2024-1-5" 를 더한 것. 주요사항보고서의 결정일과 사용자가 적는 기간이 이렇게 온다. */
 export function writtenDay(input: unknown): string | null {
-  const m = typeof input === "string" ? /^(\d{4})\s*년\s*(\d{1,2})\s*월\s*(\d{1,2})\s*일$/.exec(input.trim()) : null;
+  const text = typeof input === "string" ? input.trim() : "";
+  const m = /^(\d{4})\s*년\s*(\d{1,2})\s*월\s*(\d{1,2})\s*일$/.exec(text)
+    ?? /^(\d{4}) ?(?<sep>[-./ ]) ?(\d{1,2}) ?\k<sep> ?(\d{1,2})\.?$/.exec(text)?.filter((_, i) => i !== 2);
   return calendarDay(m ? m[1] + m[2].padStart(2, "0") + m[3].padStart(2, "0") : input);
 }
 
