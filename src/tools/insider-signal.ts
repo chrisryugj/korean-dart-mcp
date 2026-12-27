@@ -105,12 +105,21 @@ export const insiderSignalTool = defineTool({
     const all = raw.list ?? [];
 
     // 기간 필터 (YYYY-MM-DD / YYYYMMDD 모두 수용)
+    const seen = new Set<string>();
     const filtered = all
       .map((it) => ({ it, ymd: normalizeRcept(it.rcept_dt) }))
-      .filter(({ ymd }) => {
+      .filter(({ it, ymd }) => {
         if (!ymd) return false;
         if (startYmd && ymd < startYmd) return false;
         if (endYmd && ymd > endYmd) return false;
+
+        // 한 접수에 여러 보고자와 주식 종류가 있을 수 있어 번호가 확인되고 모든 필드가 같은 행만 한 번 센다.
+        const no = it.rcept_no;
+        const receipt = typeof no === "string" || typeof no === "number" ? String(no).trim() : "";
+        if (!/^\d{14}$/.test(receipt)) return true;
+        const key = JSON.stringify(Object.keys(it).sort().map((field) => [field, it[field]]));
+        if (seen.has(key)) return false;
+        seen.add(key);
         return true;
       })
       .map(({ it, ymd }) => ({ ...it, rcept_dt: ymd as string }));

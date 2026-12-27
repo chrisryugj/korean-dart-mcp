@@ -54,3 +54,39 @@ it("최강 클러스터는 최근 매수 분기가 아니라 가장 크게 기�
   const r = await insider([...many("2025-02-01", 20, "-10"), ...many("2025-11-01", 3, "10")]);
   expect(r.summary.strongest_quarter).toBe("2025Q1");
 });
+
+it("접수번호와 모든 필드가 같은 행은 필드 순서가 달라도 전체와 분기에서 한 번만 센다", async () => {
+  const buy = { ...report("2025-04-15", "가", "100"), rcept_no: "20250415000101" };
+  const sell = { ...report("2025-04-15", "나", "-40"), rcept_no: "20250415000102" };
+  const flat = { ...report("2025-04-15", "다", "0"), rcept_no: "20250415000103" };
+  const r = await insider([
+    buy, sell, flat, { rcept_no: buy.rcept_no, ...report("2025-04-15", "가", "100") }, { ...sell }, { ...flat },
+  ], { reporters_topn: 2 });
+  expect(r.summary).toMatchObject({
+    reports_total: 3, buy_events: 1, sell_events: 1, net_change_shares: 60, unique_buyers: 1, unique_sellers: 1,
+  });
+  expect(r.summary_text).toContain("3건 보고 (매수 1 / 매도 1)");
+  expect(r.quarterly_clusters).toMatchObject([{
+    quarter: "2025Q2", net_change: 60, reporters_total: 2, reporters_truncated: false,
+    reporters: [{ name: "가", change: 100 }, { name: "나", change: -40 }],
+  }]);
+});
+
+it("접수번호, 보고자, 주식 종류, 상세와 합계 구분, 증감 수량 중 하나라도 다르면 보존한다", async () => {
+  const row = {
+    ...report("2025-04-15", "가", "10"), rcept_no: "20250415000101", stock_knd: "보통주", se: "상세",
+  };
+  const r = await insider([
+    row, { ...row, rcept_no: "20250415000102" }, { ...row, repror: "나" },
+    { ...row, stock_knd: "우선주" }, { ...row, se: "합계" }, { ...row, sp_stock_lmp_irds_cnt: "20" },
+  ]);
+  expect(r.summary).toMatchObject({ reports_total: 6, buy_events: 6, unique_buyers: 2, net_change_shares: 70 });
+});
+
+it.each([{}, { rcept_no: " " }, { rcept_no: "-" }])(
+  "접수번호를 확인할 수 없으면 같은 내용도 각각 센다 (%j)", async (fields) => {
+    const row = { ...report("2025-04-15", "가", "10"), ...fields };
+    const r = await insider([row, { ...row }]);
+    expect(r.summary).toMatchObject({ reports_total: 2, buy_events: 2, net_change_shares: 20 });
+  },
+);
