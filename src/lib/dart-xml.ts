@@ -84,6 +84,21 @@ function decodeHtmlEntities(xml: string): string {
   });
 }
 
+// 첫 > 전에는 A<B 같은 라벨도 온다. > 뒤에는 다음 태그를 넘어가며
+// 닫는 따옴표를 찾지 않는다. 병합 속성을 찾을 때는 문자열 끝도 경계다.
+function quotedValue(quote: string): string {
+  const nextTag = /[!?/]|[A-Za-z][\w-]*(?:\s|\/?>)/.source;
+  return `${quote}[^${quote}>]*(?:>(?:[^${quote}<]|<(?!${nextTag}))*)?${quote}`;
+}
+const QUOTED_VALUE = String.raw`\s*(?:${quotedValue('"')}|${quotedValue("'")})(?=[\s/>]|$)`;
+// 온전한 인용부가 없을 때만 등호 하나를 소비해 같은 구간을 여러 방식으로 나누지 않는다.
+const ATTRS = `(?:[^<>=]|=${QUOTED_VALUE}|=(?!${QUOTED_VALUE}))*`;
+const MARKUP = new RegExp(
+  String.raw`<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<(?![!?])(?:(\/?)([A-Za-z][\w-]*)(${ATTRS})>)?`, "g",
+);
+// 라벨 안에 적힌 COLSPAN·ROWSPAN은 실제 병합 속성이 아니다.
+const SPAN_OR_VALUE = new RegExp(String.raw`\s((?:COL|ROW)SPAN)\s*=\s*["']?(\d+)|=${QUOTED_VALUE}`, "gi");
+
 /**
  * XML 해석기가 문서 전체를 포기하게 만드는 DART 원문의 두 가지 모양을 정리한다.
  *
@@ -104,9 +119,8 @@ export function normalizeMarkup(source: string): string {
     /<(style|script)(?=[\s/>])[^<>]*?(?:\/\s*>|>(?:(?!<\1(?=[\s/>]))[\s\S])*?<\/\1\s*>)/gi, "",
   );
   const names = new Set(Array.from(xml.matchAll(/<\/([A-Za-z][\w-]*)\s*>/g), (m) => m[1].toUpperCase()));
-  // 온전한 속성값(`="…"`) 안에 든 `<` 와 `>` 는 태그의 끝으로 보지 않는다.
   return xml.replace(
-    /<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<(?![!?])(?:(\/?)([A-Za-z][\w-]*)((?:="[^"]*"(?=[\s/>])|[^<>=]|=(?!"[^"]*"[\s/>]))*)>)?/g,
+    MARKUP,
     (whole, slash = "", rawName = "", attrs = "") => {
       if (whole.startsWith("<![CDATA[")) return literals[Number(whole.slice(9, -3))];
       if (whole.startsWith("<!--")) return whole;
@@ -114,10 +128,10 @@ export function normalizeMarkup(source: string): string {
       if (name === "BR") return " ";
       const selfClosing = attrs.endsWith("/") || (VOID_TAGS.has(name) && !names.has(name)) ? "/" : "";
       if (!names.has(name) && !selfClosing) return "&lt;" + whole.slice(1);
-      const spans = Array.from(
-        attrs.matchAll(/\s((?:COL|ROW)SPAN)\s*=\s*["']?(\d+)/gi),
-        (m: string[]) => ` ${m[1].toUpperCase()}="${m[2]}"`,
-      ).join("");
+      let spans = "";
+      for (const [, key, value] of attrs.matchAll(SPAN_OR_VALUE)) {
+        if (key) spans += ` ${key.toUpperCase()}="${value}"`;
+      }
       return `<${slash}${name}${spans}${selfClosing}>`;
     },
   );

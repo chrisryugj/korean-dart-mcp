@@ -52,6 +52,33 @@ it.each([
   expect(md).toBe("| 미수금 |  |\n| --- | --- |\n| 1 | 2 |");
 });
 
+it.each([
+  `ENG='A > B'`,
+  `ENG="A<B"`,
+  `ENG="A>B<C"`,
+  `ENG="A> B < 3"`,
+  `ENG='A<B > C'`,
+  `ENG = "A > B"`,
+  `ENG=  'A ">" B > C COLSPAN="7"'`,
+  `ENG\t=\n"A '>' B > C ROWSPAN='9'"`,
+])("속성값 안의 부등호와 병합 문구를 본문과 표에 넣지 않는다: %s", (attr) => {
+  const body = `<P ${attr}>기준 3 > 2</P><TABLE><TR>` +
+    `<TH ROWSPAN='2' ${attr}>구분</TH><TH ${attr} COLSPAN = "2">금액</TH></TR>` +
+    `<TR><TD ${attr}>10</TD><TD>20</TD></TR></TABLE>`;
+  expect(dartXmlToMarkdown(doc(body))).toBe("기준 3 > 2\n\n| 구분 | 금액 |  |\n| --- | --- | --- |\n|  | 10 | 20 |");
+});
+
+it.each(["'", '"'])("닫히지 않은 %s 뒤의 문단과 다음 태그를 보존한다", (quote) => {
+  const body = `<P ENG=${quote}미완>첫 문단</P><P ENG=${quote} 다음 > 값${quote}>둘째 문단</P>`;
+  expect(dartXmlToMarkdown(doc(body))).toBe("첫 문단\n\n둘째 문단");
+});
+
+it("주석 안의 속성은 무시하고 CDATA 안의 속성은 그대로 둔다", () => {
+  const literal = `<TD ENG='A > B' COLSPAN="2">원문</TD>`;
+  const body = `<!-- <P ENG = "A > B">주석</P> --><P ENG='A > B'><![CDATA[${literal}]]></P>`;
+  expect(dartXmlToMarkdown(doc(body))).toBe(literal);
+});
+
 it("거래소 공시(HTML)의 닫지 않는 태그와 작은따옴표 병합 칸을 읽는다", () => {
   const html =
     '<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN" "http://www.w3.org/TR/html4/loose.dtd">\n<html><head><meta content="gdi" http-equiv="X-UA"><STYLE>.xforms { font-size: 10px }</STYLE><title>제목</title><SCRIPT>f()</SCRIPT></head>' +
