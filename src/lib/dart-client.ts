@@ -48,17 +48,25 @@ export class DartClient {
       return Buffer.from(await res.arrayBuffer());
     }, this.timeout * 4);
     // PK\x03\x04 (zip local file header) 또는 PK\x05\x06 (empty zip) 으로 시작해야 정상
-    if (buf.length >= 2 && buf[0] === 0x50 && buf[1] === 0x4b) return buf;
-    // JSON 에러 응답 감지
-    const head = buf.subarray(0, Math.min(512, buf.length)).toString("utf8");
-    if (head.trimStart().startsWith("{")) {
-      try {
-        const err = JSON.parse(head) as { status?: string; message?: string };
-        throw new Error(
-          `DART ${path} → [${err.status ?? "?"}] ${err.message ?? head}`,
-        );
-      } catch (e) {
-        if (e instanceof Error && e.message.startsWith("DART ")) throw e;
+    const signature = buf.length >= 4 ? buf.readUInt32LE(0) : 0;
+    if (signature === 0x04034b50 || signature === 0x06054b50) return buf;
+    // 오류 본문은 전체 JSON으로만 판독하고, 비정상적으로 큰 응답은 앞부분만 진단한다.
+    const head = buf.subarray(0, 512).toString("utf8");
+    if (buf.length <= 64 * 1024) {
+      const text = buf.toString("utf8").trimStart();
+      if (text.startsWith("{")) {
+        let err: { status?: unknown; message?: unknown } | undefined;
+        try {
+          err = JSON.parse(text);
+        } catch {
+          // 잘린 JSON은 아래 비-ZIP 진단으로 넘긴다.
+        }
+        if (err) {
+          const status = typeof err.status === "string" || typeof err.status === "number"
+            ? String(err.status).slice(0, 32) : "?";
+          const message = typeof err.message === "string" ? err.message : text;
+          throw new Error(`DART ${path} → [${status}] ${message.slice(0, 200)}`);
+        }
       }
     }
     throw new Error(`DART ${path} → 비-ZIP 응답 (${buf.length}B): ${head.slice(0, 200)}`);
