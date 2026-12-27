@@ -176,6 +176,20 @@ function xmlToText(xml: string): string {
     .trim();
 }
 
+// 일반 해독에 실패한 구형 공시의 복원 근거를 확인한다.
+function hasKoreanDocumentName(xml: string): boolean {
+  // 주석과 처리 지시문은 빼고 CDATA 안의 태그 예시는 글자로만 읽는다.
+  const header = xml.slice(0, 8192).replace(
+    /<!--[\s\S]*?(?:-->|$)|<\?[\s\S]*?(?:\?>|$)|<!\[CDATA\[([\s\S]*?)(?:\]\]>|$)/g,
+    (_, text?: string) => text?.replace(/</g, "&lt;") ?? "",
+  );
+  // 첫 문서명만 검사한다. 본문 안의 동명 태그나 속성에 든 한글은 근거가 아니다.
+  const tag = /<(DOCUMENT-NAME|BODY)(?=[\s/>])(?:[^"'<>]|"[^"]*"|'[^']*')*>/i.exec(header);
+  if (!tag || tag[1].toUpperCase() === "BODY" || tag[0].endsWith("/>")) return false;
+  const title = /^([^<]*)<\/DOCUMENT-NAME\s*>/i.exec(header.slice(tag.index + tag[0].length));
+  return !!title && /[가-힣]{2}/.test(title[1]);
+}
+
 function declaredEncoding(head: string): string {
   // XML 선언이 우선이다. 거래소 HTML은 짧은 형식과 Content-Type 형식을 모두 쓴다.
   const declaration = /^\s*<\?xml\s[^<>]*?\bencoding\s*=\s*["']([^"']*)["']/i.exec(head);
@@ -261,7 +275,7 @@ function decodeXml(buf: Buffer, recovered: (mislabeled: boolean, hasPrivateUse: 
     if ((utf8 || /^(?:cp949|windows-?949|euc-?kr)$/.test(enc)) &&
         /^\s*<\?xml\s[^<>]*?\bencoding\s*=\s*["'](?:utf-?8|cp949|windows-?949|euc-?kr)["'][^<>]*\?>\s*<DOCUMENT(?:\s|>)/i.test(bytes)) {
       const korean = decodeKoreanReport(buf);
-      if (korean && /<DOCUMENT-NAME(?:\s[^<>]*)?>[^<>]*[가-힣]{2}[^<>]*<\/DOCUMENT-NAME>/i.test(korean.slice(0, 8192))) {
+      if (korean && hasKoreanDocumentName(korean)) {
         recovered(utf8, /[\uE000-\uE0BB]/.test(korean));
         return korean;
       }

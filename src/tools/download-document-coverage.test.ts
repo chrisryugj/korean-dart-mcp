@@ -334,6 +334,55 @@ it("조각을 가로지르는 사용자 정의 문자와 두 영역의 모든 �
   });
 });
 
+it.each(["raw", "text", "markdown"])("구형 공시의 문서명 속성 안에 부등호가 있어도 한글 제목을 확인한다 (%s)", async (format) => {
+  const report = oldReport.replace('ACODE="11011"', 'ACODE="11011" ENG="A > B > C"');
+  const [before, after] = report.split("12,345");
+  const data = Buffer.concat([iconv.encode(before, "cp949"), privateCodes, iconv.encode(after, "cp949")]);
+  const result = await run([["원문.xml", data]], { format });
+  expect(result).toMatchObject({
+    file_coverage: [{ status: "full" }],
+    content: expect.stringContaining("사업보고서"),
+    warning: expect.stringContaining("사용자 정의"),
+  });
+  if (format === "raw") expect((result as { content: string }).content).toContain('ENG="A > B > C"');
+});
+
+it("주석·CDATA·처리 지시문과 속성에 적힌 한글을 실제 문서명으로 세지 않는다", async () => {
+  const title = "<DOCUMENT-NAME>사업보고서</DOCUMENT-NAME>";
+  const doc = oldReport.replace("사업보고서", "Report");
+  const files = [
+    doc.replace("<DOCUMENT>", `<DOCUMENT><!--${title}-->`),
+    doc.replace("<BODY>", `<BODY><![CDATA[${title}]]>`),
+    doc.replace("<DOCUMENT>", `<DOCUMENT><?note ${title}?>`),
+    doc.replace('ACODE="11011"', "ENG='A > 한글'"),
+  ].map((text, i): [string, Buffer] => [i + ".xml", iconv.encode(text, "cp949")]);
+  expect(await run(files, { format: "raw" })).toMatchObject({
+    raw_char_count: 0,
+    file_coverage: files.map(() => ({ status: "conversion_failed" })),
+  });
+});
+
+it("문서명 안의 CDATA만 제목의 일부로 읽는다", async () => {
+  const report = oldReport.replace("사업보고서", "<![CDATA[사업보고서]]>");
+  expect(await run([["공시.xml", iconv.encode(report, "cp949")]], { format: "raw" })).toMatchObject({
+    content: report,
+    file_coverage: [{ status: "full" }],
+  });
+});
+
+it("제목이 없거나 비어 있으면 본문의 동명 태그로 대체하지 않는다", async () => {
+  const files = ["", "<DOCUMENT-NAME/>", "<DOCUMENT-NAME>Report</DOCUMENT-NAME>"].map(
+    (header, i): [string, Buffer] => [
+      i + ".xml",
+      iconv.encode(oldReport.replace(/<DOCUMENT-NAME.*?<BODY>/, header + "<BODY><DOCUMENT-NAME>예시</DOCUMENT-NAME>"), "cp949"),
+    ],
+  );
+  expect(await run(files, { format: "raw" })).toMatchObject({
+    raw_char_count: 0,
+    file_coverage: files.map(() => ({ status: "conversion_failed" })),
+  });
+});
+
 it("한글 문서명 없는 비표준 파일과 손상된 본문을 CP949로 잘못 복원하지 않는다", async () => {
   const files: [string, Buffer][] = [
     ["비표준.xml", iconv.encode(oldReport.replace("사업보고서", "Report"), "cp949")],
