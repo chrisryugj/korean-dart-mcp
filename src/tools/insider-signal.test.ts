@@ -90,3 +90,12 @@ it.each([{}, { rcept_no: " " }, { rcept_no: "-" }])(
     expect(r.summary).toMatchObject({ reports_total: 2, buy_events: 2, net_change_shares: 20 });
   },
 );
+
+it.each([["매수", "100", "strong_buy_cluster"], ["매도", "-100", "strong_sell_cluster"]])(
+  "%s 인원이 한 분기에 모였을 때만 strong 신호를 준다", async (_name, change, strong) => {
+    const names = ["가", "나", "다"];
+    const spread = await insider(names.map((n, i) => report(`2026-0${i * 3 + 1}-15`, n, change)));
+    expect(spread.summary).toMatchObject({ signal: "neutral_or_mixed", strongest_quarter: null });
+    const together = await insider(names.map((n) => report("2026-04-15", n, change)));
+    expect(together.summary).toMatchObject({ signal: strong, strongest_quarter: "2026Q2" });
+  });
