@@ -96,6 +96,8 @@ interface YearMetrics {
   year: number;
   source_base_year?: number;
   source_period?: "thstrm" | "frmtrm" | "bfefrmtrm";
+  /** 이 해의 금액이 연결(CFS)인지 별도(OFS)인지. DART 가 알려 주지 않으면 null. */
+  fs_div: string | null;
   revenue: number | null;
   operating_income: number | null;
   net_income: number | null;
@@ -108,13 +110,14 @@ interface YearMetrics {
 }
 
 function computeRatios(m: YearMetrics): YearMetrics {
-  if (m.net_income != null && m.equity && m.equity !== 0) {
+  // 자본총계가 0 이하(완전자본잠식)면 순손실이 플러스 ROE 로, 부채비율이 마이너스로 뒤집힌다. 비율을 내지 않는다.
+  if (m.net_income != null && m.equity != null && m.equity > 0) {
     m.roe_pct = Number(((m.net_income / m.equity) * 100).toFixed(2));
   }
   if (m.operating_income != null && m.revenue && m.revenue !== 0) {
     m.op_margin_pct = Number(((m.operating_income / m.revenue) * 100).toFixed(2));
   }
-  if (m.liabilities != null && m.equity && m.equity !== 0) {
+  if (m.liabilities != null && m.equity != null && m.equity > 0) {
     m.debt_to_equity_pct = Number(((m.liabilities / m.equity) * 100).toFixed(2));
   }
   return m;
@@ -147,6 +150,8 @@ interface Snapshot {
   window: { start_year: number; end_year: number; years: number };
   fs_preference: string;
   api_calls: number;
+  /** 완전자본잠식이나 연결·별도 전환처럼 비율을 내지 않았거나 그대로 비교하면 안 되는 사정. */
+  warnings: string[];
   series: YearMetrics[];
   ratios: {
     avg_roe_pct: number | null;
@@ -211,6 +216,7 @@ async function computeSnapshot(
         year: y,
         source_base_year: r.base_year,
         source_period: period,
+        fs_div: filtered[0].fs_div || null,
         revenue: pickAccount(filtered, "revenue", period),
         operating_income: pickAccount(filtered, "operating_income", period),
         net_income: pickAccount(filtered, "net_income", period),
@@ -234,14 +240,29 @@ async function computeSnapshot(
   const first = series[0];
   const last = series[series.length - 1];
   const periodsLen = series.length > 1 ? last.year - first.year : 0;
-  const revenue_cagr = first && last ? cagr(first.revenue, last.revenue, periodsLen) : null;
-  const net_income_cagr = first && last ? cagr(first.net_income, last.net_income, periodsLen) : null;
+  // 종속회사가 생기거나 없어지면 공시 기준이 별도와 연결 사이에서 바뀐다. 양 끝의 기준이 다르면 성장률이 아니다.
+  const sameBasis = !!first && first.fs_div === last.fs_div;
+  const revenue_cagr = sameBasis ? cagr(first.revenue, last.revenue, periodsLen) : null;
+  const net_income_cagr = sameBasis ? cagr(first.net_income, last.net_income, periodsLen) : null;
+  const impaired = series.filter((s) => s.equity != null && s.equity <= 0).map((s) => s.year);
+  const switches = series.filter((s, i) => i > 0 && s.fs_div !== series[i - 1].fs_div);
+  const basisKo = (fs: string | null) => (fs === "CFS" ? "연결" : fs === "OFS" ? "별도" : "기준 미상");
+  const warnings: string[] = [];
+  if (impaired.length) {
+    warnings.push(`${impaired.join("·")}년 자본총계가 0 이하(완전자본잠식)라 ROE와 부채비율을 내지 않음`);
+  }
+  if (switches.length) {
+    warnings.push(
+      `재무제표 기준이 바뀜: ${basisKo(first.fs_div)}${switches.map((s) => ` → ${s.year}년 ${basisKo(s.fs_div)}`).join("")}. ` +
+        "ROE·부채비율 평균에는 두 기준이 섞여 있음" + (sameBasis ? "" : ", CAGR은 양 끝의 기준이 달라 내지 않음"),
+    );
+  }
   const avg_roe = roes.length ? Number((roes.reduce((a, b) => a + b, 0) / roes.length).toFixed(2)) : null;
   const latest_debt = last?.debt_to_equity_pct ?? null;
 
   const checklist = {
     consistent_high_roe: {
-      pass: roes.length >= 3 && roes.every((r) => r >= 15),
+      pass: roes.length >= 3 && !impaired.length && roes.every((r) => r >= 15),
       rule: "모든 연도 ROE ≥ 15%",
       evidence: { roes, years_observed: roes.length },
     },
@@ -268,6 +289,7 @@ async function computeSnapshot(
     window: { start_year: startYear, end_year: endYear, years },
     fs_preference: preferConsolidated ? "CFS>OFS" : "OFS>CFS",
     api_calls: baseYears.length,
+    warnings,
     series,
     ratios: {
       avg_roe_pct: avg_roe,
@@ -342,6 +364,7 @@ export const buffettQualitySnapshotTool = defineTool({
       corp_code: s.snap.resolved.corp_code,
       window: s.snap.window,
       years_observed: s.snap.series.length,
+      warnings: s.snap.warnings,
       avg_roe_pct: s.snap.ratios.avg_roe_pct,
       roe_stddev: s.snap.ratios.roe_stddev,
       latest_debt_to_equity_pct: s.snap.ratios.latest_debt_to_equity_pct,

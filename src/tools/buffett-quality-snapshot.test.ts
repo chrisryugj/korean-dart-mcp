@@ -103,3 +103,54 @@ it("총액 계정의 띄어쓰기와 주석 번호를 허용하고 귀속 대상
   ]).run({ corps: ["가"], years: 3, end_year: 2025 });
   expect(r.series[2]).toMatchObject({ revenue: 200, operating_income: 20, net_income: 5 });
 });
+
+/** 사업보고서 하나(2023~2025년)의 매출, 순이익, 자본, 부채. */
+const statement = (fs_div: string, rows: Record<string, [number, number, number]>) =>
+  Object.entries(rows).map(([account_nm, [y2023, y2024, y2025]]) => ({
+    account_nm, fs_div,
+    bfefrmtrm_amount: String(y2023), frmtrm_amount: String(y2024), thstrm_amount: String(y2025),
+  }));
+
+it("완전자본잠식인 해의 순손실을 높은 ROE와 낮은 부채비율로 바꾸지 않는다", async () => {
+  const list = statement("CFS", {
+    매출액: [100, 110, 120], 당기순이익: [-50, 20, -30], 자본총계: [-100, 100, 0], 부채총계: [300, 80, 200],
+  });
+  const r = await setup(2025, list).run({ corps: ["가"], years: 3, end_year: 2025 });
+  expect(r.series.map((s: any) => [s.roe_pct, s.debt_to_equity_pct])).toEqual([[null, null], [20, 80], [null, null]]);
+  expect(r.ratios).toMatchObject({ avg_roe_pct: 20, latest_debt_to_equity_pct: null, revenue_cagr_pct: 9.54 });
+  expect(r.checklist.low_debt.pass).toBe(false);
+  expect(r.warnings).toEqual([expect.stringMatching(/^2023·2025년 자본총계가 0 이하/)]);
+});
+
+it("한 해라도 완전자본잠식이면 모든 연도 ROE 조건을 통과시키지 않는다", async () => {
+  const t = setup(2025);
+  t.getJson.mockImplementation(async (_path, q) => ({
+    status: "000",
+    list: statement("CFS", q.bsns_year === "2025"
+      ? { 당기순이익: [20, 20, 20], 자본총계: [100, 100, 100] }
+      : { 당기순이익: [-20, 20, 20], 자본총계: [-100, 100, 100] }),
+  }) as any);
+  const r = await t.run({ corps: ["가"], years: 6, end_year: 2025 });
+  expect(r.checklist.consistent_high_roe).toMatchObject({ pass: false, evidence: { roes: [20, 20, 20, 20, 20] } });
+});
+
+it("별도에서 연결로 바뀐 회사는 기준을 표시하고 양 끝을 이어 성장률을 내지 않는다", async () => {
+  const t = setup(2025);
+  const amounts = { 매출액: [100, 110, 120], 당기순이익: [10, 11, 12], 자본총계: [100, 100, 100] } as Record<string, [number, number, number]>;
+  const basis = (first: string, last: string) => t.getJson.mockImplementation(async (_path, q) => ({
+    status: "000", list: statement(q.bsns_year === "2025" ? last : first, amounts),
+  }) as any);
+  basis("OFS", "CFS");
+  const mixed = await t.run({ corps: ["가"], years: 6, end_year: 2025 });
+  expect(mixed.series.map((s: any) => s.fs_div)).toEqual(["OFS", "OFS", "OFS", "CFS", "CFS", "CFS"]);
+  expect(mixed.ratios).toMatchObject({ avg_roe_pct: 11, revenue_cagr_pct: null, net_income_cagr_pct: null });
+  expect(mixed.warnings).toEqual([expect.stringMatching(/별도 → 2023년 연결.*CAGR은 양 끝의 기준이 달라/)]);
+  const compared = await t.run({ corps: ["가", "나"], years: 6, end_year: 2025 });
+  expect(compared.rows[0].warnings).toEqual(mixed.warnings);
+  expect(compared.rankings.by_revenue_cagr_desc).toEqual([]);
+
+  basis("CFS", "CFS");
+  const same = await t.run({ corps: ["가"], years: 6, end_year: 2025 });
+  expect(same.ratios.revenue_cagr_pct).toBe(3.71);
+  expect(same.warnings).toEqual([]);
+});
