@@ -206,12 +206,13 @@ export const insiderSignalTool = defineTool({
         .filter((c) => c.cluster !== "mixed_or_thin")
         .sort((a, b) => Math.abs(b.buyers - b.sellers) - Math.abs(a.buyers - a.sellers))[0] ?? null;
 
+    // 분기마다 한 명씩 산 것은 몰린 것이 아니다. 기준 인원이 모인 분기가 있을 때만 strong 으로 본다.
     const signal: "strong_buy_cluster" | "strong_sell_cluster" | "neutral_or_mixed" | "no_data" =
       missing
         ? "no_data"
-        : buyers.size >= args.cluster_threshold && buyers.size > sellers.size * 2
+        : buyers.size > sellers.size * 2 && clusters.some((c) => c.cluster === "buy_cluster")
         ? "strong_buy_cluster"
-        : sellers.size >= args.cluster_threshold && sellers.size > buyers.size * 2
+        : sellers.size > buyers.size * 2 && clusters.some((c) => c.cluster === "sell_cluster")
           ? "strong_sell_cluster"
           : "neutral_or_mixed";
 
