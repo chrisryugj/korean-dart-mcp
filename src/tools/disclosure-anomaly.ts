@@ -22,7 +22,7 @@ const Input = z.object({
   audit_years: z
     .array(z.number().int().min(2015))
     .optional()
-    .describe("감사인·의견 비교할 연도 (미지정 시 기간의 최근 3년)"),
+    .describe("감사인·의견 비교할 연도 (미지정 시 사업보고서가 나온 최근 3년)"),
 });
 
 interface ListItem {
@@ -224,34 +224,43 @@ export const disclosureAnomalyTool = defineTool({
     );
 
     // 2. 감사인·의견 시계열
-    const endYear = parseInt(end_de.slice(0, 4), 10);
-    const years =
-      args.audit_years && args.audit_years.length > 0
-        ? args.audit_years.slice().sort((a, b) => a - b)
-        : [endYear - 2, endYear - 1, endYear];
+    const now = new Date(Date.now() + 9 * 3600_000); // 한국 시간
+    const endYear = Math.min(parseInt(end_de.slice(0, 4), 10), now.getUTCFullYear());
+    const explicitYears = !!args.audit_years?.length;
+    const years = explicitYears
+      ? args.audit_years!.slice().sort((a, b) => a - b)
+      : [endYear - 2, endYear - 1, endYear];
 
-    const auditResults = await Promise.all(
-      years.map(async (year) => {
-        try {
-          const raw = await ctx.client.getJson<{
-            status: string;
-            message: string;
-            list?: AuditItem[];
-          }>("accnutAdtorNmNdAdtOpinion.json", {
-            corp_code: record.corp_code,
-            bsns_year: String(year),
-            reprt_code: "11011",
-          });
-          if (raw.status !== "000") {
-            const status = typeof raw.status === "string" && /^\d{3}$/.test(raw.status) ? raw.status : null;
-            return { year, status, cause: status === null ? "" : ` (${statusCause(status)})`, items: [] as AuditItem[] };
-          }
-          return { year, status: raw.status, cause: "", items: raw.list ?? [] };
-        } catch (e) {
-          return { year, status: null, cause: failureCause(e), items: [] as AuditItem[] };
+    const readAudit = async (year: number) => {
+      try {
+        const raw = await ctx.client.getJson<{
+          status: string;
+          message: string;
+          list?: AuditItem[];
+        }>("accnutAdtorNmNdAdtOpinion.json", {
+          corp_code: record.corp_code,
+          bsns_year: String(year),
+          reprt_code: "11011",
+        });
+        if (raw.status !== "000") {
+          const status = typeof raw.status === "string" && /^\d{3}$/.test(raw.status) ? raw.status : null;
+          return { year, status, cause: status === null ? "" : ` (${statusCause(status)})`, items: [] as AuditItem[] };
         }
-      }),
-    );
+        return { year, status: raw.status, cause: "", items: raw.list ?? [] };
+      } catch (e) {
+        return { year, status: null, cause: failureCause(e), items: [] as AuditItem[] };
+      }
+    };
+    const auditResults = await Promise.all(years.map(readAudit));
+
+    // 올해 사업보고서는 결산 뒤에, 작년 것은 3월 말까지 나온다. 아직 없으면 그 앞 해를 읽어 비교할 3년을 채운다.
+    const lastDue = now.getUTCFullYear() - (now.getUTCMonth() < 3 ? 2 : 1);
+    while (!explicitYears && years[2] > lastDue && auditResults[2].status === "013") {
+      years.pop();
+      auditResults.pop();
+      years.unshift(years[0] - 1);
+      auditResults.unshift(await readAudit(years[0]));
+    }
 
     const auditTimeline = auditResults.map((r) => {
       // 당기의 연결과 별도 행을 함께 본다. 어느 한쪽만 비적정이어도 그 의견을 앞세운다.
