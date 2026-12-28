@@ -273,6 +273,22 @@ describe("감사정보 당기 선별", () => {
   });
 });
 
+it.each([[41, 41, false], [101, 100, true]])("공시 %i쪽 가운데 %i쪽을 읽고 잘렸는지 알린다", async (total, read, truncated) => {
+  const asked: number[] = [];
+  const ctx = {
+    resolver: { resolve: () => ({ corp_code: "00000001", corp_name: "시험회사" }) },
+    client: { getJson: async (path: string, q: { page_no: number }) => {
+      if (path !== "list.json") return { status: "013" };
+      asked.push(q.page_no);
+      // 정정공시는 가장 오래된 쪽에만 있다.
+      return { status: "000", total_page: total, list: [{ report_nm: q.page_no === 41 ? "[기재정정]사업보고서" : "분기보고서" }] };
+    } },
+  } as unknown as ToolCtx;
+  const r = (await disclosureAnomalyTool.handler({ corp: "시험회사", end: "20241231" }, ctx)) as any;
+  expect(asked).toEqual(Array.from({ length: read }, (_, i) => i + 1));
+  expect(r.stats).toMatchObject({ disclosures_total: read, amendments: 1, disclosures_truncated: truncated });
+});
+
 describe("isNonCleanOpinion", () => {
   it.each(["부적정", "부적정의견", "비적정", "한정", "의견거절", "Qualified", "Adverse opinion"])("%s", (o) => {
     expect(isNonCleanOpinion(o)).toBe(true);

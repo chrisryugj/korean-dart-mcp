@@ -25,6 +25,9 @@ const Input = z.object({
     .describe("감사인·의견 비교할 연도 (미지정 시 사업보고서가 나온 최근 3년)"),
 });
 
+/** 공시가 가장 많은 축인 삼성전자가 3년에 41쪽(4,027건)이다. */
+const MAX_PAGES = 100;
+
 interface ListItem {
   rcept_no: string;
   corp_name: string;
@@ -192,6 +195,7 @@ export const disclosureAnomalyTool = defineTool({
     // 1. 공시 목록 수집 (페이지 순회)
     const disclosures: ListItem[] = [];
     let page_no = 1;
+    let list_truncated = false;
     while (true) {
       const raw = await ctx.client.getJson<DartListResp>("list.json", {
         corp_code: record.corp_code,
@@ -207,7 +211,10 @@ export const disclosureAnomalyTool = defineTool({
       disclosures.push(...(raw.list ?? []));
       if (!raw.total_page || page_no >= raw.total_page) break;
       page_no++;
-      if (page_no > 20) break; // 상한
+      if (page_no > MAX_PAGES) {
+        list_truncated = true;
+        break;
+      }
     }
 
     // 정정공시 비율
@@ -385,6 +392,7 @@ export const disclosureAnomalyTool = defineTool({
       flags,
       stats: {
         disclosures_total: disclosures.length,
+        disclosures_truncated: list_truncated,
         amendments: amendments.length,
         amendment_ratio: Number(amendment_ratio.toFixed(3)),
         capital_stress_filings: capitalStress.length,
