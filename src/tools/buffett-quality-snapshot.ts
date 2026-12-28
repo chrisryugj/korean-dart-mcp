@@ -254,7 +254,8 @@ async function computeSnapshot(
   if (switches.length) {
     warnings.push(
       `재무제표 기준이 바뀜: ${basisKo(first.fs_div)}${switches.map((s) => ` → ${s.year}년 ${basisKo(s.fs_div)}`).join("")}. ` +
-        "ROE·부채비율 평균에는 두 기준이 섞여 있음" + (sameBasis ? "" : ", CAGR은 양 끝의 기준이 달라 내지 않음"),
+        "ROE·부채비율 평균에는 두 기준이 섞여 있음" + (sameBasis ? "" : ", CAGR은 양 끝의 기준이 달라 내지 않음") +
+        (preferConsolidated ? ". prefer_consolidated 를 false 로 조회하면 대부분 별도 기준 하나로 볼 수 있음" : ""),
     );
   }
   const avg_roe = roes.length ? Number((roes.reduce((a, b) => a + b, 0) / roes.length).toFixed(2)) : null;

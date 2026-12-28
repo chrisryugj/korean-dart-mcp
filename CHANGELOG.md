@@ -1,5 +1,37 @@
 # Changelog
 
+## [0.10.12] - 2026-12-28
+
+@renovys 님의 PR 4건(#44~#47)을 넣었다. `disclosure_anomaly` 를 연도 지정 없이 쓰거나 `buffett_quality_snapshot` 으로 자본잠식 회사를 본다면 올리는 것이 좋다.
+
+상장사 150곳의 실제 응답으로 비교했다.
+
+| 항목 | 0.10.11 | 0.10.12 |
+| --- | --- | --- |
+| `disclosure_anomaly` 기본 조회가 찾은 감사인 교체 | 38건 | 60건 |
+| 같은 조회에서 감사정보를 다 확인하지 못한 회사 | 149곳 | 58곳 |
+| 몰린 분기가 없는데 `strong_*_cluster` 로 나온 회사 | 7곳 | 0곳 |
+| 2년 연속 완전자본잠식인 회사의 평균 ROE(예) | 189.54% | -35.14% |
+| 삼성전자 최근 3년 공시 가운데 읽은 것 | 2,000건 | 4,027건 |
+
+종료일을 2024년 말로 지정한 `disclosure_anomaly` 는 150곳 모두 결과가 같다.
+
+### Changed
+
+- `disclosure_anomaly`: `audit_years` 를 지정하지 않으면 사업보고서가 나온 최근 3년을 비교한다. 제출 기한이 지났는데 자료가 없는 해는 전처럼 `감사정보 없음` 으로 알린다. 감사정보 요청이 한두 번 늘어난다(#44)
+- `buffett_quality_snapshot`: 첫 해와 마지막 해가 연결과 별도로 다르면 매출·순이익 CAGR 을 `null` 로 둔다. 연결 우선으로 조회했으면 `prefer_consolidated: false` 로 다시 볼 수 있다고 알린다(#45)
+- `insider_signal`: 기준 인원이 한 분기에 모인 적이 있어야 `strong_buy_cluster`·`strong_sell_cluster` 를 낸다(#46)
+
+### Added
+
+- `buffett_quality_snapshot`: 해마다 `fs_div`(연결 CFS, 별도 OFS), 자본잠식과 기준 전환을 알리는 `warnings`(#45)
+- `disclosure_anomaly`: `stats.disclosures_truncated`(#47)
+
+### Fixed
+
+- `buffett_quality_snapshot`: 자본총계가 0 이하인 해의 순손실이 플러스 ROE 로, 부채비율이 마이너스로 나오던 것(#45)
+- `disclosure_anomaly`: 공시가 2,000건을 넘으면 앞 기간을 표시 없이 빼던 것. 10,000건까지 읽는다(#47)
+
 ## [0.10.11] - 2026-12-28
 
 원문이나 XBRL 을 내려받지 못했을 때 이유를 바로 알 수 있게 한다. @renovys 님의 PR(#43)에 실제 응답 꼴인 XML 을 더했다.

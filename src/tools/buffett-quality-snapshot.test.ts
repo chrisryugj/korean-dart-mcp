@@ -144,7 +144,10 @@ it("별도에서 연결로 바뀐 회사는 기준을 표시하고 양 끝을 �
   const mixed = await t.run({ corps: ["가"], years: 6, end_year: 2025 });
   expect(mixed.series.map((s: any) => s.fs_div)).toEqual(["OFS", "OFS", "OFS", "CFS", "CFS", "CFS"]);
   expect(mixed.ratios).toMatchObject({ avg_roe_pct: 11, revenue_cagr_pct: null, net_income_cagr_pct: null });
-  expect(mixed.warnings).toEqual([expect.stringMatching(/별도 → 2023년 연결.*CAGR은 양 끝의 기준이 달라/)]);
+  expect(mixed.warnings).toEqual([expect.stringMatching(/별도 → 2023년 연결.*CAGR은 양 끝의 기준이 달라.*prefer_consolidated 를 false/)]);
+  // 이미 별도로 조회했으면 같은 조회를 다시 권하지 않는다
+  const separate = await t.run({ corps: ["가"], years: 6, end_year: 2025, prefer_consolidated: false });
+  expect(separate.warnings).toEqual([expect.not.stringContaining("prefer_consolidated")]);
   const compared = await t.run({ corps: ["가", "나"], years: 6, end_year: 2025 });
   expect(compared.rows[0].warnings).toEqual(mixed.warnings);
   expect(compared.rankings.by_revenue_cagr_desc).toEqual([]);
