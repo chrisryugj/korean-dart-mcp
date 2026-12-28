@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { ToolCtx } from "./_helpers.js";
 import { disclosureAnomalyTool, isNonCleanOpinion } from "./disclosure-anomaly.js";
 
@@ -317,4 +317,50 @@ it("감사인 이름이 상충한 해는 미확인으로 두고, 앞뒤 해의 �
     expect(r.summary_text).toContain("가 → 미확인 → 다");
     expect(r.audit_timeline[1]).toMatchObject({ auditor: null, opinion: "한정", message: expect.stringContaining("감사인") });
   }
+});
+
+describe("감사인 비교 연도", () => {
+  const audits = {
+    2022: [row("제1기", "가")], 2023: [row("제2기", "가")], 2024: [row("제3기", "나")], 2025: [row("제4기", "나")],
+  };
+  const at = async (now: string, list: Record<string, object[]>, args: object = {}) => {
+    vi.useFakeTimers({ now: new Date(now), toFake: ["Date"] });
+    const asked: number[] = [];
+    try {
+      const ctx = {
+        resolver: { resolve: () => ({ corp_code: "00000001", corp_name: "시험회사" }) },
+        client: { getJson: async (path: string, q: Record<string, string>) => {
+          if (path === "list.json") return { status: "013" };
+          asked.push(Number(q.bsns_year));
+          return list[q.bsns_year] ? { status: "000", list: list[q.bsns_year] } : { status: "013" };
+        } },
+      } as unknown as ToolCtx;
+      const r = (await disclosureAnomalyTool.handler({ corp: "시험회사", ...args }, ctx)) as any;
+      return { years: r.audit_years, changes: r.stats.auditor_changes, incomplete: r.audit_incomplete, asked };
+    } finally {
+      vi.useRealTimers();
+    }
+  };
+
+  it("올해 사업보고서가 아직 없으면 재작년의 감사인 교체까지 본다", async () => {
+    expect(await at("2026-12-28T03:00:00Z", audits)).toEqual({
+      years: [2023, 2024, 2025], changes: 1, incomplete: false, asked: [2024, 2025, 2026, 2023],
+    });
+  });
+
+  it("3월까지는 작년 사업보고서도 아직 없을 수 있다", async () => {
+    expect(await at("2027-01-15T03:00:00Z", audits)).toMatchObject({ years: [2023, 2024, 2025], changes: 1 });
+    expect(await at("2026-03-20T03:00:00Z", audits)).toMatchObject({ years: [2023, 2024, 2025], changes: 1 });
+  });
+
+  it("나왔어야 할 작년 보고서가 없으면 앞 해로 메우지 않고 알린다", async () => {
+    const { 2025: _, ...late } = audits;
+    expect(await at("2026-12-28T03:00:00Z", late)).toMatchObject({ years: [2023, 2024, 2025], incomplete: true });
+  });
+
+  it("지정한 연도와 지난 기간은 그대로 조회한다", async () => {
+    expect((await at("2026-12-28T03:00:00Z", audits, { audit_years: [2026, 2025] })).years).toEqual([2025, 2026]);
+    expect((await at("2026-12-28T03:00:00Z", {}, { end: "20231231" })).years).toEqual([2021, 2022, 2023]);
+    expect((await at("2026-12-28T03:00:00Z", audits, { end: "20301231" })).asked).toEqual([2024, 2025, 2026, 2023]);
+  });
 });
