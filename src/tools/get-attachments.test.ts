@@ -262,6 +262,19 @@ function redirect(location: string, status = 302) {
   return new Response("읽지 않을 이동 안내", { status, headers: { Location: location } });
 }
 
+it("첨부 파일은 내려받기 화면 주소를 Referer 로 보내 받고, 이동한 주소에도 그대로 보낸다", async () => {
+  // DART 는 이 헤더가 없으면 HTTP 200 에 0바이트를 준다 (#48)
+  const sent: Array<string | null> = [];
+  const responses = [new Response(node), new Response(attachment("자료.pdf", "/pdf/download/pdf.do")), redirect("/pdf/final"), new Response("모의 PDF")];
+  vi.stubGlobal("fetch", async (_url: string, options?: RequestInit) => {
+    sent.push(new Headers(options?.headers).get("referer"));
+    return responses[sent.length - 1];
+  });
+  const r = await getAttachmentsTool.handler({ rcept_no, mode: "extract", index: 0 }, {} as ToolCtx);
+  expect(r).toMatchObject({ markdown: "첨부 본문" });
+  expect(sent).toEqual([null, null, download, download]);
+});
+
 it("뷰어·목록·파일의 정상 이동을 따르고 마지막 목록 주소에서 상대 경로를 푼다", async () => {
   const first = redirect(`next.do?rcpNo=${rcept_no}`, 301);
   const cancel = vi.spyOn(first.body!, "cancel");

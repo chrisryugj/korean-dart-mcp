@@ -166,7 +166,7 @@ function parseAttachmentTable(html: string, pageUrl: string, rceptNo: string): A
   return rows;
 }
 
-async function fetchDart(url: string, rceptNo: string) {
+async function fetchDart(url: string, rceptNo: string, referer?: string) {
   let current = dartUrl(url, rceptNo);
   const seen = new Set<string>();
   while (current) {
@@ -176,7 +176,8 @@ async function fetchDart(url: string, rceptNo: string) {
     if (seen.has(address)) throw new Error("DART 이동 주소가 순환합니다.");
     if (seen.size > MAX_REDIRECTS) throw new Error("DART 이동 횟수 한도를 넘었습니다.");
     seen.add(address);
-    const res = await fetch(address, { headers: { "User-Agent": USER_AGENT }, redirect: "manual" });
+    const headers = { "User-Agent": USER_AGENT, ...(referer ? { Referer: referer } : {}) };
+    const res = await fetch(address, { headers, redirect: "manual" });
     if (res.ok) return { res, finalUrl: address };
 
     await res.body?.cancel();
@@ -191,8 +192,9 @@ async function fetchDart(url: string, rceptNo: string) {
   throw new Error("DART 요청 주소의 출처 또는 접수번호를 확인할 수 없습니다.");
 }
 
-async function fetchBinary(url: string, rceptNo: string): Promise<Buffer> {
-  const { res } = await fetchDart(url, rceptNo);
+/** 링크를 읽은 내려받기 화면 주소를 Referer 로 보낸다. 없으면 DART 가 HTTP 200 에 0바이트를 준다 (#48) */
+async function fetchBinary(url: string, rceptNo: string, pageUrl: string | null): Promise<Buffer> {
+  const { res } = await fetchDart(url, rceptNo, pageUrl ?? undefined);
   return Buffer.from(await res.arrayBuffer());
 }
 
@@ -376,7 +378,7 @@ export const getAttachmentsTool = defineTool({
             "markdown으로 주요 계정을, markdown_full로 전체 계정과 계산 검증 결과를 조회할 수 있습니다.",
         };
       }
-      const zipBuf = await fetchBinary(target.download_url, args.rcept_no);
+      const zipBuf = await fetchBinary(target.download_url, args.rcept_no, info.download_page_url);
       const innerFiles = await extractZipEntries(zipBuf);
       if (args.zip_index === undefined) {
         // 기존 entries는 그대로 순회해 추출할 수 있게 두고 전체 목록에도 같은 원본 번호를 쓴다.
@@ -448,7 +450,7 @@ export const getAttachmentsTool = defineTool({
       };
     }
 
-    const buf = await fetchBinary(target.download_url, args.rcept_no);
+    const buf = await fetchBinary(target.download_url, args.rcept_no, info.download_page_url);
     // kordoc 내부에서 ArrayBuffer 를 detach 할 수 있어 파싱 전에 크기 캡처
     const sizeBytes = buf.length;
     const parsed = await kordocParse(buf);

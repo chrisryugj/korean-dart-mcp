@@ -1,6 +1,6 @@
 {
   "name": "korean-dart-mcp",
-  "version": "0.10.12",
+  "version": "0.10.13",
   "description": "OpenDART 18개 MCP 도구. 금융감독원 전자공시(DART)를 AI로 검색·조회·분석",
   "type": "module",
   "main": "build/index.js",

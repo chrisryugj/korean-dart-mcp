@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.10.13] - 2026-12-30
+
+`get_attachments` 의 `mode: "extract"` 가 PDF 첨부를 하나도 읽지 못하던 것을 고친다(#48, @jeongshlaw).
+
+| PDF 첨부 받기 | 0.10.12 | 0.10.13 |
+| --- | --- | --- |
+| 본문이 나온 공시(사업보고서, 주요사항, 일괄신고서, 지분, 감사, 합병) | 8건 중 0건 | 8건 중 8건 |
+
+### Fixed
+
+- `get_attachments`: 첨부 파일을 받을 때 내려받기 화면 주소를 `Referer` 로 보낸다. 이 헤더가 없으면 DART 가 HTTP 200 에 0바이트를 보내 `EMPTY_INPUT` 으로 끝났다(#48)
+
 ## [0.10.12] - 2026-12-28
 
 @renovys 님의 PR 4건(#44~#47)을 넣었다. `disclosure_anomaly` 를 연도 지정 없이 쓰거나 `buffett_quality_snapshot` 으로 자본잠식 회사를 본다면 올리는 것이 좋다.
